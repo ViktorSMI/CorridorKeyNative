@@ -12,6 +12,7 @@
 #include <cmath>
 #include <iostream>
 #include <limits>
+#include <numbers>
 #include <random>
 #include <stdexcept>
 
@@ -502,6 +503,216 @@ void checkOfxCudaZeroCopy(ckn::GpuContext& gpu) {
     }
     std::cout << "PASS: OFX CUDA Zero-Copy (gpuFastHash64 exact, gpuUnpackOfxSource, gpuApplyLookToOfx max_err=" << maxLookErr << ")\n";
 }
+
+void checkFlashAttention(ckn::GpuContext& gpu) {
+    using A = ckn::KernelArg;
+    auto pairs = [](const ckn::GpuTensor& x) { return A::buffer(x.address, x.count() / 2); };
+    auto ceilDiv = [](size_t n, size_t d) { return (n + d - 1) / d; };
+    auto ones = gpu.upload(std::array{1.f, 1.f, 1.f}, {3}, ckn::ScalarType::Float32);
+    auto zeros = gpu.upload(std::array{0.f, 0.f}, {2}, ckn::ScalarType::Float32);
+
+    std::mt19937 rng(2026);
+    std::normal_distribution<float> norm(0.f, 0.75f);
+
+    float worstMaxErr = 0.f;
+    double worstMeanErr = 0.0;
+
+    for (size_t d : {size_t(64), size_t(80), size_t(96)}) {
+        for (bool masked : {false, true}) {
+            const size_t maskRows = masked ? 3 : 1;
+            const size_t batch = masked ? 2 : 1; // tests batch > 1 modulo maskRows!
+            const size_t windows = batch * maskRows;
+            const size_t heads = 2;
+            const size_t n = masked ? 295 : 203; // non-multiple of 64 and 128; spans 3 CTAs!
+            const size_t elems = windows * heads * n * d;
+            std::vector<float> qHost(elems), kHost(elems), vHost(elems);
+            for (size_t i = 0; i < elems; ++i) {
+                qHost[i] = norm(rng);
+                kHost[i] = norm(rng);
+                vHost[i] = norm(rng);
+            }
+            const ckn::Shape shape{windows, heads, n, d};
+            auto qRef = gpu.upload(qHost, shape, ckn::ScalarType::Bfloat16);
+            auto kRef = gpu.upload(kHost, shape, ckn::ScalarType::Bfloat16);
+            auto vRef = gpu.upload(vHost, shape, ckn::ScalarType::Bfloat16);
+            auto oRef = gpu.empty(shape, ckn::ScalarType::Bfloat16);
+
+            auto qFast = gpu.upload(qHost, shape, ckn::ScalarType::Bfloat16);
+            auto kFast = gpu.upload(kHost, shape, ckn::ScalarType::Bfloat16);
+            auto vFast = gpu.upload(vHost, shape, ckn::ScalarType::Bfloat16);
+            auto oFast = gpu.empty(shape, ckn::ScalarType::Bfloat16);
+
+            ckn::GpuTensor regions = zeros;
+            ckn::GpuTensor spans = zeros;
+            if (masked) {
+                const size_t numTiles = ceilDiv(n, 64);
+                std::vector<int32_t> regHost(maskRows * n, -1);
+                std::vector<int32_t> spanHost;
+                spanHost.reserve(maskRows * numTiles * 2);
+                for (size_t w = 0; w < maskRows; ++w) {
+                    // Window 0: mixed regions 0,1,2 + trailing -1 inside CTA 1 & all -1 CTA 2
+                    // Window 1: single region 0 across first 140 tokens + -1
+                    // Window 2: all -1 (fully padded window!)
+                    for (size_t i = 0; i < n; ++i) {
+                        int32_t r = -1;
+                        if (w == 0) {
+                            if (i < 70) r = 0;
+                            else if (i < 135) r = 1;
+                            else if (i < 160) r = 2;
+                            else r = -1;
+                        } else if (w == 1) {
+                            r = (i < 140) ? 0 : -1;
+                        }
+                        regHost[w * n + i] = r;
+                    }
+                    for (size_t tile = 0; tile < numTiles; ++tile) {
+                        int32_t low = INT32_MAX, high = INT32_MIN;
+                        for (size_t j = tile * 64; j < tile * 64 + 64; ++j) {
+                            const int32_t val = regHost[w * n + std::min(j, n - 1)];
+                            low = std::min(low, val);
+                            high = std::max(high, val);
+                        }
+                        spanHost.push_back(low);
+                        spanHost.push_back(high);
+                    }
+                }
+                regions = gpu.uploadBytes(std::as_bytes(std::span(regHost)), {maskRows, n}, ckn::ScalarType::Int32);
+                spans = gpu.uploadBytes(std::as_bytes(std::span(spanHost)), {spanHost.size()}, ckn::ScalarType::Int32);
+            }
+
+            const float log2Scale = std::numbers::log2e_v<float> / std::sqrt(float(d));
+
+            // 1. Reference ck_attn
+            {
+                const unsigned refShared = unsigned(2 * (2 * 64 * (d + 8) * 2 + 4 * 64));
+                const std::array<A, 11> refArgs{
+                    pairs(qRef), pairs(kRef), pairs(vRef), A::tensor(regions), A::tensor(spans), A::tensor(ones), pairs(oRef),
+                    A::integer(n), A::integer(heads), A::integer(masked ? maskRows : 0), A::real(log2Scale)};
+                char name[32];
+                const int len = std::snprintf(name, sizeof(name), "attn%zu%s", d, masked ? "_masked" : "");
+                gpu.launch("ck_attn", std::string_view(name, size_t(len)),
+                           ceilDiv(n, 128), windows * heads, 1, 128, refShared, refArgs);
+            }
+
+            // 2. Fast FlashAttention-2
+            {
+                const size_t totalVec8 = qFast.count() / 8;
+                auto vec8 = [](const ckn::GpuTensor& x) { return A::buffer(x.address, x.count() / 8); };
+                const std::array<A, 5> cvtArgs{vec8(qFast), vec8(kFast), vec8(vFast), A::integer(totalVec8), A::real(log2Scale)};
+                gpu.launch("flash_attn", "bf16_to_f16_qkv_inplace", ceilDiv(totalVec8, 256), 3, 1, 256, 0, cvtArgs);
+                const unsigned faShared = unsigned(2 * 64 * (d + 8) * 2 + (masked ? 256 : 0));
+                const std::array<A, 9> faArgs{
+                    A::tensor(qFast), A::tensor(kFast), A::tensor(vFast), A::tensor(regions), A::tensor(spans), A::tensor(oFast),
+                    A::integer(n), A::integer(heads), A::integer(masked ? maskRows : 0)};
+                char name[32];
+                const int len = std::snprintf(name, sizeof(name), "fa_attn%zu%s", d, masked ? "_masked" : "");
+                gpu.launch("flash_attn", std::string_view(name, size_t(len)),
+                           ceilDiv(n, 128), windows * heads, 1, 256, faShared, faArgs);
+            }
+
+            auto refOut = gpu.download(oRef);
+            auto fastOut = gpu.download(oFast);
+            float maxErr = 0.f;
+            double sumErr = 0.0;
+            for (size_t i = 0; i < refOut.size(); ++i) {
+                if (!std::isfinite(fastOut[i]))
+                    throw std::runtime_error("flash_attn produced NaN/Inf for d=" + std::to_string(d) + (masked ? " masked" : ""));
+                const float e = std::abs(fastOut[i] - refOut[i]);
+                maxErr = std::max(maxErr, e);
+                sumErr += e;
+            }
+            const double meanErr = sumErr / double(refOut.size());
+            worstMaxErr = std::max(worstMaxErr, maxErr);
+            worstMeanErr = std::max(worstMeanErr, meanErr);
+            if (maxErr > 0.02f || meanErr > 0.002) {
+                throw std::runtime_error("flash_attn mismatch for d=" + std::to_string(d) +
+                                         (masked ? " masked" : " unmasked") +
+                                         " max=" + std::to_string(maxErr) + " mean=" + std::to_string(meanErr));
+            }
+        }
+    }
+    std::cout << "PASS: FlashAttention-2 (D=64/80/96 unmasked+masked+batch>1+padding, worst max_err=" << worstMaxErr
+              << ", mean_err=" << worstMeanErr << ")\n";
+
+    // Also verify 2x-rate FP16-TC GEMM kernel (BF16 I/O, bias, accumulate, BF16 & F32 outputs) against ck_gemm.
+    {
+        const size_t M = 259, N = 264, K = 520, stride = 280, offset = 8; // non-tile-multiple M/N/K + stride/offset!
+        std::vector<float> xHost(M * K), wHost(N * K), bHost(N), initHost(M * stride, 0.25f);
+        for (float& v : xHost) v = norm(rng) * 0.25f;
+        for (float& v : wHost) v = norm(rng) * 0.25f;
+        for (float& v : bHost) v = norm(rng) * 0.1f;
+        auto xDev = gpu.upload(xHost, {M, K}, ckn::ScalarType::Bfloat16);
+        auto wDev = gpu.upload(wHost, {N, K}, ckn::ScalarType::Bfloat16);
+        auto bDev = gpu.upload(bHost, {N}, ckn::ScalarType::Float32);
+        auto words = [](const ckn::GpuTensor& t) { return A::buffer(t.address, t.bytes() / 4); };
+        float maxGemmErr = 0.f;
+        for (bool outF32 : {false, true}) {
+            for (bool acc : {false, true}) {
+                for (bool hasBias : {false, true}) {
+                    const auto dt = outF32 ? ckn::ScalarType::Float32 : ckn::ScalarType::Bfloat16;
+                    auto yRef = gpu.upload(initHost, {M, stride}, dt);
+                    auto yFast = gpu.upload(initHost, {M, stride}, dt);
+                    // Reference ck_gemm
+                    {
+                        const std::array<A, 10> args{
+                            words(xDev), words(wDev), hasBias ? A::tensor(bDev) : A::buffer(wDev.address, 0), words(yRef),
+                            A::integer(M), A::integer(N), A::integer(K), A::integer(stride), A::integer(offset), A::integer(K)};
+                        char nm[64];
+                        const int len = std::snprintf(nm, sizeof(nm), "gemm_square_%s%s%s",
+                                                      outF32 ? "f32" : "bf16", acc ? "_acc" : "", hasBias ? "_bias" : "");
+                        const unsigned shared = std::max(unsigned(3 * 256 * 64), 8u * 16 * (4 * 32 + 16));
+                        gpu.launch("ck_gemm", std::string_view(nm, size_t(len)),
+                                   ceilDiv(M, 128) * ceilDiv(N, 128), 1, 1, 256, shared, args);
+                    }
+                    // Fast gemm_fp16tc
+                    {
+                        const std::array<A, 9> fargs{
+                            A::buffer(xDev.address, xDev.count() / 8),
+                            A::buffer(wDev.address, wDev.count() / 8),
+                            hasBias ? A::tensor(bDev) : A::buffer(wDev.address, 0),
+                            words(yFast),
+                            A::integer(M), A::integer(N), A::integer(K), A::integer(stride), A::integer(offset)};
+                        char nm[64];
+                        const int len = std::snprintf(nm, sizeof(nm), "gemm_fp16tc_%s%s%s",
+                                                      outF32 ? "f32" : "bf16", acc ? "_acc" : "", hasBias ? "_bias" : "");
+                        gpu.launch("flash_attn", std::string_view(nm, size_t(len)),
+                                   ceilDiv(M, 128) * ceilDiv(N, 128), 1, 1, 128, 0, fargs);
+                    }
+                    const auto ref = gpu.download(yRef);
+                    const auto got = gpu.download(yFast);
+                    for (size_t r = 0; r < M; ++r) {
+                        for (size_t c = 0; c < stride; ++c) {
+                            const size_t i = r * stride + c;
+                            if (!std::isfinite(got[i])) throw std::runtime_error("gemm_fp16tc produced NaN/Inf");
+                            const float err = std::abs(got[i] - ref[i]);
+                            if (err > maxGemmErr) {
+                                maxGemmErr = err;
+                                if (err > 0.05f) {
+                                    float cpu = (acc ? 0.25f : 0.f);
+                                    if (c >= offset && c < offset + N) {
+                                        const size_t nc = c - offset;
+                                        if (hasBias) cpu += bHost[nc];
+                                        for (size_t kk = 0; kk < K; ++kk)
+                                            cpu += ckn::roundBfloat(xHost[r * K + kk]) * ckn::roundBfloat(wHost[nc * K + kk]);
+                                    } else {
+                                        cpu = 0.25f;
+                                    }
+                                    throw std::runtime_error("gemm_fp16tc mismatch outF32=" + std::to_string(outF32) +
+                                        " acc=" + std::to_string(acc) + " bias=" + std::to_string(hasBias) +
+                                        " r=" + std::to_string(r) + " c=" + std::to_string(c) +
+                                        " ref=" + std::to_string(ref[i]) + " got=" + std::to_string(got[i]) +
+                                        " cpu=" + std::to_string(cpu));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if (maxGemmErr > 0.05f) throw std::runtime_error("gemm_fp16tc error too high: " + std::to_string(maxGemmErr));
+        std::cout << "PASS: FP16-TC GEMM (all 8 bf16/f32/acc/bias variants + stride/offset, max_err=" << maxGemmErr << ")\n";
+    }
+}
 }
 int main() {
     try {
@@ -516,6 +727,7 @@ int main() {
         multiply(gpu, ckn::ScalarType::Bfloat16, 4096, 1152, 32, false, true);
         multiply(gpu, ckn::ScalarType::Bfloat16, 4096, 1152, 32, true, false);
         checkStripKernels(*gpu);
+        checkFlashAttention(*gpu);
         checkPixels(*gpu);
         checkOfxCudaZeroCopy(*gpu);
         std::cout << "Native GPU allocation peak: " << gpu->peakBytes() << " bytes (live peak " << gpu->peakLiveBytes() << " bytes)\n";

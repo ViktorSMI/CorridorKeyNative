@@ -730,9 +730,10 @@ int wmain(int argc, wchar_t** argv) {
     SetConsoleOutputCP(CP_UTF8);
     bool interactive = (argc == 1);
     bool quiet = false;
+    bool pauseOnExit = false;
     bool doCheck = false, doUpdate = false, doInstallModels = false, doUninstall = false;
     bool skipModels = false, forceModels = false, keepRaw = false, purgeModels = false, noEnv = false;
-    std::string repoOverride, versionOverride;
+    std::string repoOverride, versionOverride, currentVersionOverride;
     std::wstring proxy;
     fs::path installDir, localSourceDir, modelsDirOverride;
 
@@ -754,8 +755,10 @@ int wmain(int argc, wchar_t** argv) {
             else if (arg == L"--purge-models") purgeModels = true;
             else if (arg == L"--no-env") noEnv = true;
             else if (arg == L"--quiet") quiet = true;
+            else if (arg == L"--pause") pauseOnExit = true;
             else if (arg == L"--repo") repoOverride = wideToUtf8(nextArg());
             else if (arg == L"--version") versionOverride = ckn::versioning::stripLeadingV(wideToUtf8(nextArg()));
+            else if (arg == L"--current-version") currentVersionOverride = ckn::versioning::stripLeadingV(wideToUtf8(nextArg()));
             else if (arg == L"--install-dir") installDir = nextArg();
             else if (arg == L"--install-local") localSourceDir = nextArg();
             else if (arg == L"--models-dir") modelsDirOverride = nextArg();
@@ -796,13 +799,21 @@ int wmain(int argc, wchar_t** argv) {
 
         if (doCheck) {
             const auto latest = fetchLatestRelease(repo, proxy);
-            const std::string cur = activeVer.empty() ? std::string(CKN_VERSION_STR) : activeVer;
-            const int cmp = ckn::versioning::compareVersionStrings(cur, latest.version);
+            const std::string running = !currentVersionOverride.empty() ? currentVersionOverride
+                : (!activeVer.empty() ? activeVer : std::string(CKN_VERSION_STR));
+            if (!activeVer.empty() &&
+                ckn::versioning::compareVersionStrings(running, activeVer) < 0 &&
+                ckn::versioning::compareVersionStrings(activeVer, latest.version) >= 0) {
+                std::cout << "STATUS=RESTART_REQUIRED\nCURRENT=" << running << "\nPENDING=" << activeVer
+                          << "\nLATEST=" << latest.version << "\n";
+                return 0;
+            }
+            const int cmp = ckn::versioning::compareVersionStrings(running, latest.version);
             if (cmp < 0) {
-                std::cout << "STATUS=UPDATE_AVAILABLE\nCURRENT=" << cur << "\nLATEST=" << latest.version
+                std::cout << "STATUS=UPDATE_AVAILABLE\nCURRENT=" << running << "\nLATEST=" << latest.version
                           << "\nTAG=" << latest.tag << "\n";
             } else {
-                std::cout << "STATUS=UP_TO_DATE\nCURRENT=" << cur << "\nLATEST=" << latest.version << "\n";
+                std::cout << "STATUS=UP_TO_DATE\nCURRENT=" << running << "\nLATEST=" << latest.version << "\n";
             }
             return 0;
         }
@@ -836,9 +847,19 @@ int wmain(int argc, wchar_t** argv) {
 
         if (doUpdate) {
             const auto latest = fetchLatestRelease(repo, proxy);
-            const std::string cur = activeVer.empty() ? std::string(CKN_VERSION_STR) : activeVer;
-            if (ckn::versioning::compareVersionStrings(cur, latest.version) >= 0 && !activeVer.empty()) {
-                std::cout << "STATUS=UP_TO_DATE\nCURRENT=" << cur << "\nLATEST=" << latest.version << "\n";
+            const std::string running = !currentVersionOverride.empty() ? currentVersionOverride
+                : (!activeVer.empty() ? activeVer : std::string(CKN_VERSION_STR));
+            if (!activeVer.empty() && ckn::versioning::compareVersionStrings(activeVer, latest.version) >= 0) {
+                if (ckn::versioning::compareVersionStrings(running, activeVer) < 0) {
+                    std::cout << "STATUS=RESTART_REQUIRED\nCURRENT=" << running << "\nPENDING=" << activeVer
+                              << "\nLATEST=" << latest.version << "\n";
+                } else {
+                    std::cout << "STATUS=UP_TO_DATE\nCURRENT=" << running << "\nLATEST=" << latest.version << "\n";
+                }
+                return 0;
+            }
+            if (activeVer.empty() && ckn::versioning::compareVersionStrings(running, latest.version) >= 0) {
+                std::cout << "STATUS=UP_TO_DATE\nCURRENT=" << running << "\nLATEST=" << latest.version << "\n";
                 return 0;
             }
             const fs::path tmpDir = root / L"core" / L"_staging";
@@ -882,6 +903,11 @@ int wmain(int argc, wchar_t** argv) {
         if (doInstallModels) {
             installAndOptimizeModels(modelsDir, proxy, forceModels, keepRaw, quiet);
             if (quiet) std::cout << "STATUS=MODELS_READY\n";
+            else if (pauseOnExit) {
+                std::cout << "\nModels are ready. Press Enter to close...";
+                std::string dummy;
+                std::getline(std::cin, dummy);
+            }
             return 0;
         }
 
@@ -976,7 +1002,7 @@ int wmain(int argc, wchar_t** argv) {
     } catch (const std::exception& err) {
         if (quiet) std::cout << "STATUS=ERROR\nMESSAGE=" << err.what() << "\n";
         else std::cerr << "\nERROR: " << err.what() << "\n";
-        if (interactive && !quiet) {
+        if ((interactive || pauseOnExit) && !quiet) {
             std::cout << "\nPress Enter to close...";
             std::string dummy;
             std::getline(std::cin, dummy);

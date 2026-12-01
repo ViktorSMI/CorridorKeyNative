@@ -1,3 +1,6 @@
+#define WIN32_LEAN_AND_MEAN
+#define NOMINMAX
+#include <Windows.h>
 #include "Attention.h"
 #include <algorithm>
 #include <array>
@@ -17,6 +20,39 @@ A f(float value) { return A::real(value); }
 A pairs(const GpuTensor& x) { return A::buffer(x.address, x.count() / 2); }
 size_t ceil(size_t n, size_t d) { return (n + d - 1) / d; }
 std::pair<unsigned, unsigned> attentionLaunch(size_t head) { return {unsigned(2 * (2 * 64 * (head + 8) * 2 + 4 * 64)), 128}; }
+bool useFastFlashAttention() {
+    static const bool enabled = [] {
+        char buf[16]{};
+        return !(GetEnvironmentVariableA("CKN_NO_FAST_ATTN", buf, sizeof(buf)) > 0 && buf[0] != '0');
+    }();
+    return enabled;
+}
+void launchFlashAttention(GpuContext& gpu, const GpuTensor& q, const GpuTensor& k, const GpuTensor& v,
+                          const GpuTensor& regions, const GpuTensor& spans, const GpuTensor& ones, const GpuTensor& o,
+                          size_t windows, size_t headsCount, size_t n, size_t d, bool masked, float log2Scale) {
+    if (useFastFlashAttention() && (d == 64 || d == 80 || d == 96)) {
+        const size_t totalVec8 = q.count() / 8;
+        auto vec8 = [](const GpuTensor& x) { return A::buffer(x.address, x.count() / 8); };
+        const std::array<A, 5> cvtArgs{vec8(q), vec8(k), vec8(v), u(totalVec8), f(log2Scale)};
+        gpu.launch("flash_attn", "bf16_to_f16_qkv_inplace", ceil(totalVec8, 256), 3, 1, 256, 0, cvtArgs);
+        const unsigned shared = unsigned(2 * 64 * (d + 8) * 2 + (masked ? 256 : 0));
+        const std::array<A, 9> faArgs{
+            t(q), t(k), t(v), t(regions), t(spans), t(o),
+            u(n), u(headsCount), u(masked ? regions.shape[0] : 0)};
+        char faName[32];
+        const int nameLen = std::snprintf(faName, sizeof(faName), "fa_attn%zu%s", d, masked ? "_masked" : "");
+        gpu.launch("flash_attn", std::string_view(faName, size_t(nameLen)),
+                   ceil(n, 128), windows * headsCount, 1, 256, shared, faArgs);
+        return;
+    }
+    auto [shared, threads] = attentionLaunch(d);
+    const std::array<A, 11> attention{
+        pairs(q), pairs(k), pairs(v), t(regions), t(spans), t(ones), pairs(o),
+        u(n), u(headsCount), u(masked ? regions.shape[0] : 0), f(log2Scale)};
+    char attnName[32];
+    const int nameLen = std::snprintf(attnName, sizeof(attnName), "attn%zu%s", d, masked ? "_masked" : "");
+    gpu.launch("ck_attn", std::string_view(attnName, size_t(nameLen)), ceil(n, 128), windows * headsCount, 1, threads, shared, attention);
+}
 std::vector<std::pair<size_t, size_t>> bands(size_t n, size_t shift, size_t window) {
     if (!shift) return {{0, n}};
     return {{0, n - window}, {n - window, n - shift}, {n - shift, n}};
@@ -59,13 +95,10 @@ void heads(GpuContext& gpu, AttentionCache& cache, const GpuTensor& qkv, const G
         u(norm.heads), u(d), u(g.firstHead), u(g.heads), f(1e-6f), u(3)};
     gpu.launch("ck_ops", "split", ceil(q.count() / d, 8 * (32 / (d / 8))), 1, 1, 256, 0, split);
 
-    auto [shared, threads] = attentionLaunch(d);
-    const std::array<A, 11> attention{
-        pairs(q), pairs(k), pairs(v), t(mask ? mask->regions : zeros), t(mask ? mask->spans : zeros), t(ones), pairs(o),
-        u(n), u(g.heads), u(mask ? mask->regions.shape[0] : 0), f(std::numbers::log2e_v<float> / std::sqrt(float(d)))};
-    char attnName[32];
-    const int nameLen = std::snprintf(attnName, sizeof(attnName), "attn%zu%s", d, mask ? "_masked" : "");
-    gpu.launch("ck_attn", std::string_view(attnName, size_t(nameLen)), ceil(n, 128), windows * g.heads, 1, threads, shared, attention);
+    launchFlashAttention(gpu, q, k, v,
+                         mask ? mask->regions : zeros, mask ? mask->spans : zeros, ones, o,
+                         windows, g.heads, n, d, mask.has_value(),
+                         std::numbers::log2e_v<float> / std::sqrt(float(d)));
     q = {}; k = {}; v = {};
 
     const size_t tokens = l.batch * l.frames * l.height * l.width, ld = out.shape.back();
@@ -219,12 +252,9 @@ GpuTensor visionAttention(GpuContext& gpu, const GpuTensor& qkv, size_t batch, s
     auto o = gpu.empty(shape, ScalarType::Bfloat16);
     const std::array split{t(qkv), t(q), t(k), t(v), u(batch), u(tokens), u(headsCount), u(head), u(padded)};
     gpu.launch("ck_ops", "heads", ceil(3 * q.count(), 256), 1, 1, 256, 0, split);
-    auto [shared, threads] = attentionLaunch(padded);
-    const std::array args{pairs(q), pairs(k), pairs(v), t(ones), t(ones), t(ones), pairs(o),
-                          u(tokens), u(headsCount), u(0), f(std::numbers::log2e_v<float> / std::sqrt(float(head)))};
-    char attnName[24];
-    const int len = std::snprintf(attnName, sizeof(attnName), "attn%zu", padded);
-    gpu.launch("ck_attn", std::string_view(attnName, size_t(len)), ceil(tokens, 128), batch * headsCount, 1, threads, shared, args);
+    launchFlashAttention(gpu, q, k, v, ones, ones, ones, o,
+                         batch, headsCount, tokens, padded, false,
+                         std::numbers::log2e_v<float> / std::sqrt(float(head)));
     q = {}; k = {}; v = {};
     auto output = gpu.empty({batch * tokens, headsCount * head + 8}, ScalarType::Bfloat16);
     const std::array merge{t(o), t(output), u(batch), u(tokens), u(headsCount), u(head), u(padded), u(headsCount * head + 8)};

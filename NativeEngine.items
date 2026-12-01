@@ -36,4 +36,10 @@
     <Exec Command="set &quot;INCLUDE=$(VCToolsInstallDir)include;$(WindowsSDK_IncludePath)&quot; &amp;&amp; &quot;$(CudaSdk)\bin\nvcc.exe&quot; --cubin -arch=sm_120 -allow-unsupported-compiler -I&quot;$(VCToolsInstallDir)include&quot; -ccbin &quot;$(VCToolsInstallDir)bin\Hostx64\x64&quot; &quot;$(MSBuildProjectDirectory)\Engine\Image\PixelKernels.cu&quot; -o &quot;$(IntDir)pixels.cubin&quot;" />
     <Exec Command="set &quot;INCLUDE=$(VCToolsInstallDir)include;$(WindowsSDK_IncludePath)&quot; &amp;&amp; &quot;$(CudaSdk)\bin\nvcc.exe&quot; --cubin -arch=sm_80 -allow-unsupported-compiler -I&quot;$(VCToolsInstallDir)include&quot; -ccbin &quot;$(VCToolsInstallDir)bin\Hostx64\x64&quot; &quot;$(MSBuildProjectDirectory)\Engine\Image\PixelKernels.cu&quot; -o &quot;$(IntDir)pixels_sm80.cubin&quot;" />
   </Target>
+  <Target Name="CompileFlashAttention" BeforeTargets="ResourceCompile"
+      Inputs="$(MSBuildProjectDirectory)\Engine\Gpu\FlashAttention.cu;$(MSBuildThisFileFullPath)" Outputs="$(IntDir)flash_attn.cubin;$(IntDir)flash_attn_sm80.cubin">
+    <MakeDir Directories="$(IntDir)" />
+    <Exec Command="set &quot;INCLUDE=$(VCToolsInstallDir)include;$(WindowsSDK_IncludePath)&quot; &amp;&amp; &quot;$(CudaSdk)\bin\nvcc.exe&quot; --cubin -arch=sm_120 -O3 -allow-unsupported-compiler -I&quot;$(VCToolsInstallDir)include&quot; -ccbin &quot;$(VCToolsInstallDir)bin\Hostx64\x64&quot; &quot;$(MSBuildProjectDirectory)\Engine\Gpu\FlashAttention.cu&quot; -o &quot;$(IntDir)flash_attn.cubin&quot;" />
+    <Exec Command="set &quot;INCLUDE=$(VCToolsInstallDir)include;$(WindowsSDK_IncludePath)&quot; &amp;&amp; &quot;$(CudaSdk)\bin\nvcc.exe&quot; --cubin -arch=sm_80 -O3 -allow-unsupported-compiler -I&quot;$(VCToolsInstallDir)include&quot; -ccbin &quot;$(VCToolsInstallDir)bin\Hostx64\x64&quot; &quot;$(MSBuildProjectDirectory)\Engine\Gpu\FlashAttention.cu&quot; -o &quot;$(IntDir)flash_attn_sm80.cubin&quot;" />
+  </Target>
 </Project>

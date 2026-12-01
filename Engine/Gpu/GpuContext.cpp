@@ -415,7 +415,9 @@ struct GpuContext::Impl {
         driver.check(driver.cuStreamCreateFn(&stream, CU_STREAM_NON_BLOCKING), "Create GPU compute stream");
         driver.check(driver.cuStreamCreateFn(&copyStream, CU_STREAM_NON_BLOCKING), "Create GPU copy stream");
         updateBudget();
-        const std::pair<const char*, int> resources[]{{"ck_ops", 501}, {"ck_glue", 502}, {"ck_gemm", 503}, {"ck_dw", 504}, {"ck_attn", 505}, {"pixels", 506}};
+        const std::pair<const char*, int> resources[]{
+            {"ck_ops", 501}, {"ck_glue", 502}, {"ck_gemm", 503}, {"ck_dw", 504},
+            {"ck_attn", 505}, {"pixels", 506}, {"flash_attn", 507}};
         for (const auto& [name, id] : resources) {
             CUmodule module = nullptr;
             driver.check(driver.cuModuleLoadDataFn(&module, kernelResource(id + resourceOffset)), name);

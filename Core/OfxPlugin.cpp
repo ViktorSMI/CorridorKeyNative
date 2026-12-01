@@ -104,7 +104,7 @@ struct UpdaterProcessResult {
     std::string output;
 };
 
-UpdaterProcessResult runUpdaterHidden(const std::filesystem::path& exe, const std::wstring& args) {
+UpdaterProcessResult runUpdaterHidden(const std::filesystem::path& exe, const std::wstring& args, DWORD timeoutMs = 30000) {
     SECURITY_ATTRIBUTES sa{sizeof(SECURITY_ATTRIBUTES), nullptr, TRUE};
     HANDLE readPipe = nullptr, writePipe = nullptr;
     if (!CreatePipe(&readPipe, &writePipe, &sa, 0)) {
@@ -130,18 +130,63 @@ UpdaterProcessResult runUpdaterHidden(const std::filesystem::path& exe, const st
     }
 
     std::string captured;
-    char buf[1024];
-    DWORD bytesRead = 0;
-    while (ReadFile(readPipe, buf, sizeof(buf), &bytesRead, nullptr) && bytesRead > 0) {
-        captured.append(buf, bytesRead);
+    const ULONGLONG deadline = GetTickCount64() + timeoutMs;
+    bool timedOut = false;
+    while (true) {
+        DWORD avail = 0;
+        if (!PeekNamedPipe(readPipe, nullptr, 0, nullptr, &avail, nullptr)) break;
+        if (avail > 0) {
+            char buf[1024];
+            DWORD bytesRead = 0;
+            if (!ReadFile(readPipe, buf, std::min<DWORD>(avail, sizeof(buf)), &bytesRead, nullptr) || bytesRead == 0) break;
+            captured.append(buf, bytesRead);
+            continue;
+        }
+        const DWORD waitRes = WaitForSingleObject(pi.hProcess, 40);
+        if (waitRes == WAIT_OBJECT_0) {
+            // Drain any remaining bytes buffered in the pipe after process exit.
+            while (PeekNamedPipe(readPipe, nullptr, 0, nullptr, &avail, nullptr) && avail > 0) {
+                char buf[1024];
+                DWORD bytesRead = 0;
+                if (!ReadFile(readPipe, buf, std::min<DWORD>(avail, sizeof(buf)), &bytesRead, nullptr) || bytesRead == 0) break;
+                captured.append(buf, bytesRead);
+            }
+            break;
+        }
+        if (GetTickCount64() >= deadline) {
+            timedOut = true;
+            TerminateProcess(pi.hProcess, 1);
+            WaitForSingleObject(pi.hProcess, 2000);
+            break;
+        }
     }
     CloseHandle(readPipe);
-    WaitForSingleObject(pi.hProcess, 120000);
     DWORD exitCode = 1;
     GetExitCodeProcess(pi.hProcess, &exitCode);
     CloseHandle(pi.hThread);
     CloseHandle(pi.hProcess);
+    if (timedOut) throw std::runtime_error("Timed out contacting GitHub");
     return {exitCode, std::move(captured)};
+}
+
+int showNativeDialog(const std::string& bodyUtf8, UINT flags) {
+    // Load user32.dll dynamically to keep static imports strictly KERNEL32.dll only.
+    static HMODULE user32 = LoadLibraryExW(L"user32.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    if (!user32) return 0;
+    using MsgBoxFn = int (WINAPI*)(HWND, LPCWSTR, LPCWSTR, UINT);
+    using GetFgFn = HWND (WINAPI*)();
+    const auto msgBox = reinterpret_cast<MsgBoxFn>(GetProcAddress(user32, "MessageBoxW"));
+    const auto getFg = reinterpret_cast<GetFgFn>(GetProcAddress(user32, "GetForegroundWindow"));
+    if (!msgBox) return 0;
+    const int n = MultiByteToWideChar(CP_UTF8, 0, bodyUtf8.data(), int(bodyUtf8.size()), nullptr, 0);
+    std::wstring wide(size_t(std::max(n, 0)), L'\0');
+    if (n > 0) MultiByteToWideChar(CP_UTF8, 0, bodyUtf8.data(), int(bodyUtf8.size()), wide.data(), n);
+    HWND owner = getFg ? getFg() : nullptr;
+    return msgBox(owner, wide.c_str(), L"CorridorKey Native", flags | MB_SETFOREGROUND);
+}
+
+std::wstring wideAscii(std::string_view s) {
+    return std::wstring(s.begin(), s.end());
 }
 
 bool launchUpdaterConsole(const std::filesystem::path& exe, const std::wstring& args) {
@@ -336,18 +381,8 @@ struct Instance {
     std::atomic<bool> processing{false};
     std::atomic<bool> cancelRequested{false};
     std::atomic<bool> initializing{true};
-    std::atomic<bool> updaterBusy{false};
-    std::mutex updaterMutex;
-    std::thread updaterThread;
 
-    ~Instance() {
-        std::thread toJoin;
-        {
-            std::lock_guard lock(updaterMutex);
-            toJoin = std::move(updaterThread);
-        }
-        if (toJoin.joinable()) toJoin.join();
-    }
+    ~Instance() = default;
 
     explicit Instance(OfxImageEffectHandle value) : effect(value) {
         check(fx->clipGetHandle(effect, "Source", &source, nullptr), "Source clip");
@@ -1684,51 +1719,98 @@ OfxStatus dispatch(const char* action, OfxImageEffectHandle effect, OfxPropertyS
             inst.setStatus(msg, true);
         } else if (!std::strcmp(name, "checkUpdate") || !std::strcmp(name, "installUpdate")) {
             const bool doInstall = !std::strcmp(name, "installUpdate");
-            if (inst.updaterBusy.exchange(true)) return kOfxStatOK;
             const auto updater = locateUpdaterExe();
             if (!updater) {
-                inst.updaterBusy.store(false);
-                param->paramSetValue(inst.updateStatus, "Run CorridorKeySetup.exe to enable updates");
+                const char* msg = "Run CorridorKeySetup.exe to enable updates";
+                param->paramSetValue(inst.updateStatus, msg);
+                showNativeDialog(
+                    "CorridorKeyUpdater.exe was not found.\n\nRun CorridorKeySetup.exe once to install the updater.",
+                    MB_OK | MB_ICONWARNING);
                 return kOfxStatOK;
             }
-            param->paramSetValue(inst.updateStatus, doInstall ? "Downloading update..." : "Checking for updates...");
-            std::thread oldThread;
-            {
-                std::lock_guard lock(inst.updaterMutex);
-                oldThread = std::move(inst.updaterThread);
-                inst.updaterThread = std::thread([&inst, updater = *updater, doInstall] {
-                    std::string finalMsg;
-                    try {
-                        const auto res = runUpdaterHidden(updater, doInstall ? L"--update --quiet" : L"--check --quiet");
-                        const auto st = parseKeyValue(res.output, "STATUS");
-                        if (st == "UP_TO_DATE") {
-                            finalMsg = "v" CKN_VERSION_STR " (up to date)";
-                        } else if (st == "UPDATE_AVAILABLE") {
-                            const auto lat = parseKeyValue(res.output, "LATEST");
-                            finalMsg = "v" + lat + " available (click Update)";
-                        } else if (st == "UPDATED") {
-                            const auto ver = parseKeyValue(res.output, "VERSION");
-                            finalMsg = "Updated to v" + ver + " — restart Resolve";
-                        } else {
-                            const auto msg = parseKeyValue(res.output, "MESSAGE");
-                            finalMsg = msg.empty() ? ("Update error (code " + std::to_string(res.exitCode) + ")") : msg;
-                        }
-                    } catch (const std::exception& err) {
-                        finalMsg = err.what();
+            const std::wstring curVerArg = L" --current-version " + wideAscii(CKN_VERSION_STR);
+            auto runInstallNow = [&] {
+                param->paramSetValue(inst.updateStatus, "Downloading update...");
+                try {
+                    const auto res = runUpdaterHidden(*updater, L"--update --quiet" + curVerArg, 60000);
+                    const auto st = parseKeyValue(res.output, "STATUS");
+                    if (st == "UPDATED") {
+                        const auto ver = parseKeyValue(res.output, "VERSION");
+                        param->paramSetValue(inst.updateStatus, ("Updated to v" + ver + " — restart Resolve").c_str());
+                        showNativeDialog(
+                            "Updated CorridorKey Native to v" + ver + ".\n\nRestart DaVinci Resolve to load the new version.",
+                            MB_OK | MB_ICONINFORMATION);
+                    } else if (st == "RESTART_REQUIRED") {
+                        const auto pending = parseKeyValue(res.output, "PENDING");
+                        param->paramSetValue(inst.updateStatus, ("v" + pending + " ready — restart Resolve").c_str());
+                        showNativeDialog(
+                            "Version v" + pending + " is already downloaded.\n\nRestart DaVinci Resolve to apply it.",
+                            MB_OK | MB_ICONINFORMATION);
+                    } else if (st == "UP_TO_DATE") {
+                        param->paramSetValue(inst.updateStatus, "v" CKN_VERSION_STR " (up to date)");
+                        showNativeDialog("CorridorKey Native v" CKN_VERSION_STR " is already up to date.",
+                                         MB_OK | MB_ICONINFORMATION);
+                    } else {
+                        const auto errMsg = parseKeyValue(res.output, "MESSAGE");
+                        const std::string detail = errMsg.empty() ? ("Update failed (code " + std::to_string(res.exitCode) + ")") : errMsg;
+                        param->paramSetValue(inst.updateStatus, detail.c_str());
+                        showNativeDialog("Could not install update:\n\n" + detail, MB_OK | MB_ICONERROR);
                     }
-                    param->paramSetValue(inst.updateStatus, finalMsg.c_str());
-                    inst.updaterBusy.store(false);
-                });
+                } catch (const std::exception& err) {
+                    param->paramSetValue(inst.updateStatus, err.what());
+                    showNativeDialog(std::string("Could not install update:\n\n") + err.what(), MB_OK | MB_ICONERROR);
+                }
+            };
+
+            if (doInstall) {
+                runInstallNow();
+            } else {
+                param->paramSetValue(inst.updateStatus, "Checking for updates...");
+                try {
+                    const auto res = runUpdaterHidden(*updater, L"--check --quiet" + curVerArg, 15000);
+                    const auto st = parseKeyValue(res.output, "STATUS");
+                    if (st == "UP_TO_DATE") {
+                        param->paramSetValue(inst.updateStatus, "v" CKN_VERSION_STR " (up to date)");
+                        showNativeDialog("CorridorKey Native v" CKN_VERSION_STR " is up to date.",
+                                         MB_OK | MB_ICONINFORMATION);
+                    } else if (st == "RESTART_REQUIRED") {
+                        const auto pending = parseKeyValue(res.output, "PENDING");
+                        param->paramSetValue(inst.updateStatus, ("v" + pending + " ready — restart Resolve").c_str());
+                        showNativeDialog(
+                            "Version v" + pending + " is already installed (running v" CKN_VERSION_STR ").\n\nRestart DaVinci Resolve to load the new version.",
+                            MB_OK | MB_ICONINFORMATION);
+                    } else if (st == "UPDATE_AVAILABLE") {
+                        const auto lat = parseKeyValue(res.output, "LATEST");
+                        param->paramSetValue(inst.updateStatus, ("v" + lat + " available").c_str());
+                        const int choice = showNativeDialog(
+                            "Update available: v" + lat + " (installed: v" CKN_VERSION_STR ").\n\nDownload and install now?",
+                            MB_YESNO | MB_ICONINFORMATION);
+                        if (choice == IDYES) {
+                            runInstallNow();
+                        }
+                    } else {
+                        const auto errMsg = parseKeyValue(res.output, "MESSAGE");
+                        const std::string detail = errMsg.empty() ? ("Check failed (code " + std::to_string(res.exitCode) + ")") : errMsg;
+                        param->paramSetValue(inst.updateStatus, detail.c_str());
+                        showNativeDialog("Could not check for updates:\n\n" + detail, MB_OK | MB_ICONWARNING);
+                    }
+                } catch (const std::exception& err) {
+                    param->paramSetValue(inst.updateStatus, err.what());
+                    showNativeDialog(std::string("Could not check for updates:\n\n") + err.what(), MB_OK | MB_ICONWARNING);
+                }
             }
-            if (oldThread.joinable()) oldThread.join();
         } else if (!std::strcmp(name, "downloadModels")) {
             const auto updater = locateUpdaterExe();
             if (!updater) {
                 param->paramSetValue(inst.updateStatus, "Updater not found (run CorridorKeySetup.exe)");
-            } else if (launchUpdaterConsole(*updater, L"--install-models")) {
+                showNativeDialog(
+                    "CorridorKeyUpdater.exe was not found.\n\nRun CorridorKeySetup.exe to download models.",
+                    MB_OK | MB_ICONWARNING);
+            } else if (launchUpdaterConsole(*updater, L"--install-models --pause")) {
                 param->paramSetValue(inst.updateStatus, "Downloading models in console window...");
             } else {
                 param->paramSetValue(inst.updateStatus, "Could not launch updater");
+                showNativeDialog("Could not launch CorridorKeyUpdater.exe.", MB_OK | MB_ICONERROR);
             }
         } else if (!std::strcmp(name, "Source") || !std::strcmp(name, "AlphaHint")) {
             inst.replaceShot(nullptr);
