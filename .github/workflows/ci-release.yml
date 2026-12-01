@@ -40,7 +40,7 @@ jobs:
           "sha=$sha" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
           Write-Host "Building version $version (commit $sha)"
 
-      - name: Install minimal CUDA 12.8 toolkit (nvcc + ptxas for sm_80 & sm_120)
+      - name: Install CUDA 12.8
         uses: Jimver/cuda-toolkit@v0.2.36
         with:
           cuda: '12.8.0'
@@ -48,7 +48,7 @@ jobs:
           sub-packages: '["nvcc", "cudart"]'
           use-github-cache: true
 
-      - name: Build, verify imports, run CPU unit tests & package
+      - name: Build and test
         shell: pwsh
         run: |
           pwsh -NoProfile -ExecutionPolicy Bypass -File .\Build.ps1 `
@@ -56,14 +56,14 @@ jobs:
             -Version "${{ steps.ver.outputs.version }}" `
             -Repo "${{ github.repository }}"
 
-      - name: Upload workflow artifacts
+      - name: Upload artifacts
         uses: actions/upload-artifact@v4
         with:
           name: CorridorKeyNative-v${{ steps.ver.outputs.version }}-win64
           path: dist/*
           retention-days: 30
 
-      - name: Publish GitHub Release
+      - name: Publish release
         if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master' || startsWith(github.ref, 'refs/tags/v'))
         shell: pwsh
         env:
@@ -74,16 +74,11 @@ jobs:
           $sha = "${{ steps.ver.outputs.sha }}"
           $subject = (git log -1 --pretty=%s).Trim()
           $notes = @"
-          ## CorridorKey Native $tag
+          CorridorKey Native ``$tag`` (``$sha``): $subject
 
-          - **Commit**: ``$sha`` — $subject
-          - **Static DLL imports verified**: ``KERNEL32.dll`` only (``CorridorKeyNative.ofx`` & ``CorridorKeyCore.dll``)
-          - **GPU targets**: ``sm_80`` (Ampere / Ada) + ``sm_120`` (Blackwell)
-
-          ### Installation (No Admin Required)
-          1. Download ``CorridorKeySetup-v$ver-win64.exe`` (or ``CorridorKeySetup-v$ver-win64.zip``) and run it.
-          2. It installs into ``%LOCALAPPDATA%\CorridorKeyNative``, registers user-level ``OFX_PLUGIN_PATH``, and automatically downloads & optimizes official model weights to BF16 (~2.4 GiB).
-          3. Future updates install in one click right inside DaVinci Resolve (**Updates & Models -> Install Update**, ~1.5 MiB).
+          - ``CorridorKeySetup-v$ver-win64.exe`` — installer
+          - ``CorridorKeyPortable-v$ver-win64.zip`` — portable ``.ofx.bundle`` (without models)
+          - ``CorridorKeyCore-v$ver-win64.zip`` — updater package
           "@
           $notesFile = Join-Path $env:RUNNER_TEMP 'release-notes.md'
           [IO.File]::WriteAllText($notesFile, $notes, [Text.UTF8Encoding]::new($false))

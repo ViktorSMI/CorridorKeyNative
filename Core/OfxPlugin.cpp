@@ -72,7 +72,7 @@ std::filesystem::path projectRoot() {
         std::error_code ec;
         if (std::filesystem::is_directory(appRoot / "models", ec)) return appRoot;
     }
-    throw std::runtime_error("Models not found. Run Download & Optimize Models under Updates & Models, or set Models Folder under Files & Cache.");
+    throw std::runtime_error("Models not found. Use Download Models under Updates or set Models Folder.");
 }
 
 std::optional<std::filesystem::path> locateUpdaterExe() {
@@ -673,7 +673,7 @@ bool premultiplied(OfxImageClipHandle clip) {
 OfxStatus describe(OfxImageEffectHandle effect) {
     OfxPropertySetHandle properties = nullptr; check(fx->getPropertySet(effect, &properties), "Descriptor properties");
     prop->propSetString(properties, kOfxPropLabel, 0, "CorridorKey Native");
-    prop->propSetString(properties, kOfxPropPluginDescription, 0, "Native C++/CUDA CorridorKey 2.0 green/blue/custom-screen keyer with temporal propagation, full look controls, and persistent EXR caching.");
+    prop->propSetString(properties, kOfxPropPluginDescription, 0, "CorridorKey 2.0 green/blue screen keyer.");
     prop->propSetString(properties, kOfxImageEffectPluginPropGrouping, 0, "CorridorKey Native");
     prop->propSetString(properties, kOfxImageEffectPropSupportedContexts, 0, kOfxImageEffectContextFilter);
     prop->propSetString(properties, kOfxImageEffectPropSupportedContexts, 1, kOfxImageEffectContextGeneral);
@@ -715,78 +715,78 @@ OfxStatus describeContext(OfxImageEffectHandle effect) {
     };
 
     // Main controls
-    auto p = define(kOfxParamTypeChoice, "mode", "Mode", "Process renders and caches the shot. Live keys frames interactively as you scrub.");
+    auto p = define(kOfxParamTypeChoice, "mode", "Mode", "Process caches the whole shot. Live keys frames as you scrub.");
     prop->propSetString(p, kOfxParamPropChoiceOption, 0, "Process");
     prop->propSetString(p, kOfxParamPropChoiceOption, 1, "Live");
     prop->propSetInt(p, kOfxParamPropAnimates, 0, 0);
 
-    define(kOfxParamTypePushButton, "process", "Process Shot", "Process the clip or selected frame range in the background render thread without freezing the UI.");
-    p = define(kOfxParamTypePushButton, "cancelProcess", "Cancel", "Stop shot processing. Frames finished so far are kept.");
+    define(kOfxParamTypePushButton, "process", "Process Shot", "Process the clip or selected frame range.");
+    p = define(kOfxParamTypePushButton, "cancelProcess", "Cancel", "Stop processing. Completed frames are kept.");
     prop->propSetInt(p, kOfxParamPropEnabled, 0, 0);
-    p = define(kOfxParamTypeString, "status", "Status", "Shows processing status, GPU mode, and disk cache usage.");
+    p = define(kOfxParamTypeString, "status", "Status", "Processing status and cache info.");
     prop->propSetString(p, kOfxParamPropStringMode, 0, kOfxParamStringIsLabel);
-    prop->propSetString(p, kOfxParamPropDefault, 0, "Ready to process");
+    prop->propSetString(p, kOfxParamPropDefault, 0, "Ready");
     prop->propSetInt(p, kOfxParamPropPersistant, 0, 0);
     prop->propSetInt(p, kOfxParamPropEvaluateOnChange, 0, 0);
     prop->propSetInt(p, kOfxParamPropAnimates, 0, 0);
 
-    p = define(kOfxParamTypeBoolean, "inputLinear", "Input is Linear?", "Enable for scene-linear footage. Leave off for display-coded sRGB/Rec.709.");
+    p = define(kOfxParamTypeBoolean, "inputLinear", "Linear Input", "Enable for scene-linear footage. Leave off for sRGB/Rec.709.");
     prop->propSetInt(p, kOfxParamPropDefault, 0, 0);
     prop->propSetInt(p, kOfxParamPropAnimates, 0, 0);
 
-    p = define(kOfxParamTypeChoice, "internalResolution", "Internal Resolution", "Downscale before neural inference for faster preview/render, then upscale cleanly back to source size.");
+    p = define(kOfxParamTypeChoice, "internalResolution", "Internal Resolution", "Processing resolution. Lower is faster.");
     for (int i = 0; const char* opt : {"Full", "Two Thirds", "Half", "Quarter"}) prop->propSetString(p, kOfxParamPropChoiceOption, i++, opt);
     prop->propSetInt(p, kOfxParamPropDefault, 0, 0);
     prop->propSetInt(p, kOfxParamPropAnimates, 0, 0);
 
     // Time Awareness group
-    p = define(kOfxParamTypeGroup, "timeGroup", "Time Awareness", "Temporal consistency, Reference Frame anchor, and Alpha Hint propagation.");
+    p = define(kOfxParamTypeGroup, "timeGroup", "Temporal", "Temporal consistency and hint propagation.");
     prop->propSetInt(p, kOfxParamPropGroupOpen, 0, 1);
 
-    p = define(kOfxParamTypeBoolean, "timeAwareness", "Use Time Awareness?", "When off, each frame is keyed independently. When on, neighboring frames and carried mattes enforce temporal stability.", "timeGroup");
+    p = define(kOfxParamTypeBoolean, "timeAwareness", "Temporal Stability", "Use neighboring frames for a steadier matte.", "timeGroup");
     prop->propSetInt(p, kOfxParamPropDefault, 0, 1);
     prop->propSetInt(p, kOfxParamPropAnimates, 0, 0);
 
-    p = define(kOfxParamTypeInteger, "temporal", "Temporal Radius", "Number of neighboring frames before and after each frame. More context uses more VRAM.", "timeGroup");
+    p = define(kOfxParamTypeInteger, "temporal", "Temporal Radius", "Neighboring frames before and after each frame.", "timeGroup");
     prop->propSetInt(p, kOfxParamPropDefault, 0, 1); prop->propSetInt(p, kOfxParamPropMin, 0, 0); prop->propSetInt(p, kOfxParamPropMax, 0, 8);
     prop->propSetInt(p, kOfxParamPropDisplayMin, 0, 0); prop->propSetInt(p, kOfxParamPropDisplayMax, 0, 4);
     prop->propSetInt(p, kOfxParamPropAnimates, 0, 0);
 
-    p = define(kOfxParamTypeChoice, "hintMode", "Hint Frames", "All Frames reads Alpha Hint at every frame. Single Frame reads Alpha Hint only at Reference Frame and propagates bidirectionally.", "timeGroup");
+    p = define(kOfxParamTypeChoice, "hintMode", "Hint Frames", "All Frames reads Alpha Hint on every frame. Single Frame reads it at Reference Frame only.", "timeGroup");
     prop->propSetString(p, kOfxParamPropChoiceOption, 0, "All Frames");
     prop->propSetString(p, kOfxParamPropChoiceOption, 1, "Single Frame");
     prop->propSetInt(p, kOfxParamPropDefault, 0, 0);
     prop->propSetInt(p, kOfxParamPropAnimates, 0, 0);
 
-    p = define(kOfxParamTypeBoolean, "useReferenceFrame", "Use Reference Frame", "Propagate temporal context forward and backward from the Reference Frame below.", "timeGroup");
+    p = define(kOfxParamTypeBoolean, "useReferenceFrame", "Use Reference Frame", "Start temporal propagation from the Reference Frame below.", "timeGroup");
     prop->propSetInt(p, kOfxParamPropDefault, 0, 0);
     prop->propSetInt(p, kOfxParamPropAnimates, 0, 0);
 
-    p = define(kOfxParamTypeInteger, "referenceFrame", "Reference Frame", "Anchor frame number from which bidirectional propagation starts.", "timeGroup");
+    p = define(kOfxParamTypeInteger, "referenceFrame", "Reference Frame", "Starting frame for bidirectional propagation.", "timeGroup");
     prop->propSetInt(p, kOfxParamPropDefault, 0, 0);
     prop->propSetInt(p, kOfxParamPropAnimates, 0, 0);
 
-    p = define(kOfxParamTypeDouble, "hintStrength", "Alpha Hint Strength", "How strongly the user Alpha Hint mask guides the key.", "timeGroup");
+    p = define(kOfxParamTypeDouble, "hintStrength", "Alpha Hint Strength", "How strongly the Alpha Hint mask guides the key.", "timeGroup");
     prop->propSetDouble(p, kOfxParamPropDefault, 0, 0.75); prop->propSetDouble(p, kOfxParamPropMin, 0, 0.0); prop->propSetDouble(p, kOfxParamPropMax, 0, 1.0);
     prop->propSetDouble(p, kOfxParamPropDisplayMin, 0, 0.0); prop->propSetDouble(p, kOfxParamPropDisplayMax, 0, 1.0);
     prop->propSetInt(p, kOfxParamPropAnimates, 0, 0);
 
-    p = define(kOfxParamTypeDouble, "internalHintStrength", "Internal Hint Strength", "Trust in the previous frame's predicted matte when carrying across the shot (0 disables carry).", "timeGroup");
+    p = define(kOfxParamTypeDouble, "internalHintStrength", "Carry Strength", "Weight of the previous frame's matte during shot processing (0 disables carry).", "timeGroup");
     prop->propSetDouble(p, kOfxParamPropDefault, 0, 0.95); prop->propSetDouble(p, kOfxParamPropMin, 0, 0.0); prop->propSetDouble(p, kOfxParamPropMax, 0, 1.0);
     prop->propSetDouble(p, kOfxParamPropDisplayMin, 0, 0.0); prop->propSetDouble(p, kOfxParamPropDisplayMax, 0, 1.0);
     prop->propSetInt(p, kOfxParamPropAnimates, 0, 0);
 
     // Despill group
-    p = define(kOfxParamTypeGroup, "despillGroup", "Despill", "Color-aware screen spill removal (real-time, no re-render needed).");
+    p = define(kOfxParamTypeGroup, "despillGroup", "Despill", "Screen spill removal.");
     prop->propSetInt(p, kOfxParamPropGroupOpen, 0, 1);
 
-    p = define(kOfxParamTypeChoice, "screenColorMode", "Despill Color", "Auto detects backing color from raw matte; Picked uses the eyedropper below.", "despillGroup");
+    p = define(kOfxParamTypeChoice, "screenColorMode", "Screen Color", "Auto detects screen color; Picked uses Picked Color below.", "despillGroup");
     for (int i = 0; const char* opt : {"Auto", "Green", "Blue", "Picked"}) prop->propSetString(p, kOfxParamPropChoiceOption, i++, opt);
     prop->propSetInt(p, kOfxParamPropDefault, 0, 0);
     prop->propSetInt(p, kOfxParamPropAnimates, 0, 0);
 
     p = define(kOfxParamTypeRGB, "screenColor", "Picked Color",
-               "Screen backing color. Editing automatically switches Despill Color to Picked (raise Despill Amount > 0). In Resolve, enable OpenFX Overlay in the viewer or click the swatch -> Pick Screen Color.",
+               "Custom screen color. Editing switches Screen Color to Picked.",
                "despillGroup");
     prop->propSetDouble(p, kOfxParamPropDefault, 0, 0.0);
     prop->propSetDouble(p, kOfxParamPropDefault, 1, 1.0);
@@ -807,101 +807,101 @@ OfxStatus describeContext(OfxImageEffectHandle effect) {
     prop->propSetInt(p, kOfxParamPropEvaluateOnChange, 0, 1);
 
     define(kOfxParamTypePushButton, "sampleAutoColor", "Sample Auto Color",
-           "Copy the auto-detected screen backing color from the processed shot or current Live frame into Picked Color and switch Despill Color to Picked.",
+           "Copy the auto-detected screen color into Picked Color.",
            "despillGroup");
 
-    p = define(kOfxParamTypeChoice, "despillMethod", "Despill Method", "Average neutralizes evenly; Double Limit protects warm/bright tones; Neutral fills toward local grey.", "despillGroup");
+    p = define(kOfxParamTypeChoice, "despillMethod", "Despill Method", "Average neutralizes evenly; Double Limit preserves bright tones; Neutral fills toward grey.", "despillGroup");
     for (int i = 0; const char* opt : {"Average", "Double Limit", "Neutral"}) prop->propSetString(p, kOfxParamPropChoiceOption, i++, opt);
     prop->propSetInt(p, kOfxParamPropDefault, 0, 0);
     prop->propSetInt(p, kOfxParamPropAnimates, 0, 0);
 
-    p = define(kOfxParamTypeDouble, "despill", "Despill Amount", "Strength of screen spill removal (0 = off, 1 = full).", "despillGroup");
+    p = define(kOfxParamTypeDouble, "despill", "Despill Amount", "Spill removal strength (0 = off, 1 = full).", "despillGroup");
     prop->propSetDouble(p, kOfxParamPropDefault, 0, 0.0); prop->propSetDouble(p, kOfxParamPropMin, 0, 0.0); prop->propSetDouble(p, kOfxParamPropMax, 0, 1.0);
     prop->propSetDouble(p, kOfxParamPropDisplayMin, 0, 0.0); prop->propSetDouble(p, kOfxParamPropDisplayMax, 0, 1.0);
 
     // Output group
-    p = define(kOfxParamTypeGroup, "outputGroup", "Output", "Final matte composition, encoding, and original grain preservation (real-time).");
+    p = define(kOfxParamTypeGroup, "outputGroup", "Output", "Output mode and color space.");
     prop->propSetInt(p, kOfxParamPropGroupOpen, 0, 1);
 
-    p = define(kOfxParamTypeChoice, "output", "Output", "Premultiplied cutout, alpha matte, Straight FG, Original source, or Source + Matte.", "outputGroup");
+    p = define(kOfxParamTypeChoice, "output", "Output", "Premultiplied cutout, alpha matte, Straight FG, Original, or Source + Matte.", "outputGroup");
     for (int i = 0; const char* name : {"Premultiplied", "Matte", "Straight FG", "Original", "Source + Matte"}) prop->propSetString(p, kOfxParamPropChoiceOption, i++, name);
     prop->propSetInt(p, kOfxParamPropDefault, 0, 0);
     prop->propSetInt(p, kOfxParamPropAnimates, 0, 0);
 
-    p = define(kOfxParamTypeBoolean, "outputLinear", "Linearize Output?", "Output scene-linear RGB. Leave off for display-coded sRGB.", "outputGroup");
+    p = define(kOfxParamTypeBoolean, "outputLinear", "Linear Output", "Output scene-linear RGB instead of sRGB.", "outputGroup");
     prop->propSetInt(p, kOfxParamPropDefault, 0, 0);
     prop->propSetInt(p, kOfxParamPropAnimates, 0, 0);
 
-    p = define(kOfxParamTypeBoolean, "alphaWhitePoint", "Alpha White Point", "Remap the bf16 matte ceiling (255/256) cleanly to full 1.0 opacity.", "outputGroup");
+    p = define(kOfxParamTypeBoolean, "alphaWhitePoint", "Alpha White Point", "Remap near-white matte values (255/256) to 1.0.", "outputGroup");
     prop->propSetInt(p, kOfxParamPropDefault, 0, 1);
     prop->propSetInt(p, kOfxParamPropAnimates, 0, 0);
 
-    p = define(kOfxParamTypeBoolean, "preserveOriginal", "Preserve Original (Opaque)", "Restore original source texture and grain where matte > 0.95 before despill.", "outputGroup");
+    p = define(kOfxParamTypeBoolean, "preserveOriginal", "Preserve Original (Opaque)", "Keep original source pixels where alpha > 0.95.", "outputGroup");
     prop->propSetInt(p, kOfxParamPropDefault, 0, 0);
     prop->propSetInt(p, kOfxParamPropAnimates, 0, 0);
 
     // Performance & Memory group
-    p = define(kOfxParamTypeGroup, "perfGroup", "Performance & Memory", "VRAM budget, residency profile, CUDA Graphs, and manual VRAM release.");
+    p = define(kOfxParamTypeGroup, "perfGroup", "Performance", "VRAM limit and memory settings.");
     prop->propSetInt(p, kOfxParamPropGroupOpen, 0, 0);
 
-    p = define(kOfxParamTypeChoice, "performance", "Performance", "Auto adapts to free VRAM. Max Speed pins weights, caches and CUDA graphs. Low Memory streams blocks to minimize VRAM.", "perfGroup");
+    p = define(kOfxParamTypeChoice, "performance", "Memory Mode", "Auto adapts to free VRAM. Max Speed keeps models pinned in VRAM. Low Memory streams layers to save VRAM.", "perfGroup");
     for (int i = 0; const char* opt : {"Auto", "Max Speed", "Low Memory"}) prop->propSetString(p, kOfxParamPropChoiceOption, i++, opt);
     prop->propSetInt(p, kOfxParamPropDefault, 0, 0);
     prop->propSetInt(p, kOfxParamPropAnimates, 0, 0);
 
-    p = define(kOfxParamTypeChoice, "vramLimit", "GPU Memory Limit", "Cap VRAM usage to leave headroom for DaVinci Resolve, Fusion, or Nuke.", "perfGroup");
+    p = define(kOfxParamTypeChoice, "vramLimit", "VRAM Limit", "Cap VRAM usage to leave memory for Resolve.", "perfGroup");
     for (int i = 0; const char* opt : {"Auto", "50%", "60%", "70%", "80%", "90%"}) prop->propSetString(p, kOfxParamPropChoiceOption, i++, opt);
     prop->propSetInt(p, kOfxParamPropDefault, 0, 0);
     prop->propSetInt(p, kOfxParamPropAnimates, 0, 0);
 
-    define(kOfxParamTypePushButton, "parkVram", "Release VRAM", "Park the session and release GPU weights and scratch slabs immediately.", "perfGroup");
+    define(kOfxParamTypePushButton, "parkVram", "Release VRAM", "Free GPU memory used by this plugin.", "perfGroup");
 
     // Frame Range group
-    p = define(kOfxParamTypeGroup, "range", "Frame Range", "Limit Process Shot to part of the input clip.");
+    p = define(kOfxParamTypeGroup, "range", "Frame Range", "Limit Process Shot to a frame range.");
     prop->propSetInt(p, kOfxParamPropGroupOpen, 0, 0);
-    p = define(kOfxParamTypeBoolean, "customRange", "Use Custom Range", "Use the first and last frame below.", "range");
+    p = define(kOfxParamTypeBoolean, "customRange", "Custom Range", "Process only between First Frame and Last Frame.", "range");
     prop->propSetInt(p, kOfxParamPropAnimates, 0, 0);
     for (const auto& [name, label] : {std::pair{"startFrame", "First Frame"}, {"endFrame", "Last Frame"}}) {
-        p = define(kOfxParamTypeInteger, name, label, "Frame number in the host's timeline for this clip.", "range");
+        p = define(kOfxParamTypeInteger, name, label, "Timeline frame number.", "range");
         prop->propSetInt(p, kOfxParamPropAnimates, 0, 0);
     }
 
     // Files & Cache group
-    p = define(kOfxParamTypeGroup, "files", "Files & Cache", "Persistent OpenEXR cache folder and model weights path.");
+    p = define(kOfxParamTypeGroup, "files", "Files & Cache", "Disk cache and model folders.");
     prop->propSetInt(p, kOfxParamPropGroupOpen, 0, 0);
 
-    p = define(kOfxParamTypeBoolean, "persistCache", "Save Disk Cache (EXR)", "Save ck2_NNNNNN.exr frames and .corridorkey-render.json so processed shots survive project reopen.", "files");
+    p = define(kOfxParamTypeBoolean, "persistCache", "Disk Cache (EXR)", "Save processed frames as OpenEXR so cache survives project reopen.", "files");
     prop->propSetInt(p, kOfxParamPropDefault, 0, 1);
     prop->propSetInt(p, kOfxParamPropAnimates, 0, 0);
 
-    p = define(kOfxParamTypeString, "cacheFolder", "Cache Folder", "Leave empty to use DaVinci Resolve's CacheClip\\CorridorKeyNative folder automatically. Custom folder is remembered for new nodes.", "files");
+    p = define(kOfxParamTypeString, "cacheFolder", "Cache Folder", "Leave empty to use Resolve's CacheClip folder.", "files");
     prop->propSetString(p, kOfxParamPropStringMode, 0, kOfxParamStringIsDirectoryPath);
     prop->propSetString(p, kOfxParamPropDefault, 0, "");
     prop->propSetInt(p, kOfxParamPropPersistant, 0, 1);
     prop->propSetInt(p, kOfxParamPropAnimates, 0, 0);
 
-    define(kOfxParamTypePushButton, "clearCache", "Clear Node Cache", "Release this node's processed frames from RAM and delete only this node's disk cache.", "files");
+    define(kOfxParamTypePushButton, "clearCache", "Clear Node Cache", "Delete cached frames for this node.", "files");
 
-    p = define(kOfxParamTypeString, "modelFolder", "Models Folder", "Leave empty to use the models folder beside this plugin. Custom folder is remembered globally for new nodes and restarts.", "files");
+    p = define(kOfxParamTypeString, "modelFolder", "Models Folder", "Leave empty to use the default models folder.", "files");
     prop->propSetString(p, kOfxParamPropStringMode, 0, kOfxParamStringIsDirectoryPath);
     prop->propSetString(p, kOfxParamPropDefault, 0, "");
     prop->propSetInt(p, kOfxParamPropPersistant, 0, 1);
     prop->propSetInt(p, kOfxParamPropAnimates, 0, 0);
 
-    // Updates & Models group
-    p = define(kOfxParamTypeGroup, "updatesGroup", "Updates & Models", "Check for GitHub Releases updates and download/optimize official AI model weights.");
+    // Updates group
+    p = define(kOfxParamTypeGroup, "updatesGroup", "Updates", "Plugin updates and model downloads.");
     prop->propSetInt(p, kOfxParamPropGroupOpen, 0, 0);
 
-    p = define(kOfxParamTypeString, "updateStatus", "Version & Updates", "Installed CorridorKey Native version and update status.", "updatesGroup");
+    p = define(kOfxParamTypeString, "updateStatus", "Version", "Current version and update status.", "updatesGroup");
     prop->propSetString(p, kOfxParamPropStringMode, 0, kOfxParamStringIsLabel);
     prop->propSetString(p, kOfxParamPropDefault, 0, "v" CKN_VERSION_STR " (" CKN_COMMIT_SHA ")");
     prop->propSetInt(p, kOfxParamPropPersistant, 0, 0);
     prop->propSetInt(p, kOfxParamPropAnimates, 0, 0);
     prop->propSetInt(p, kOfxParamPropEvaluateOnChange, 0, 0);
 
-    define(kOfxParamTypePushButton, "checkUpdate", "Check for Updates", "Query GitHub Releases for a newer CorridorKeyCore build.", "updatesGroup");
-    define(kOfxParamTypePushButton, "installUpdate", "Install Update", "Download and activate the latest CorridorKeyCore (~1.5 MB). Takes effect after restarting Resolve.", "updatesGroup");
-    define(kOfxParamTypePushButton, "downloadModels", "Download & Optimize Models", "Open CorridorKeyUpdater to download official weights and optimize them to BF16 locally (~2.4 GB).", "updatesGroup");
+    define(kOfxParamTypePushButton, "checkUpdate", "Check for Updates", "Check GitHub for a newer version.", "updatesGroup");
+    define(kOfxParamTypePushButton, "installUpdate", "Update", "Download the latest version (applies after restarting Resolve).", "updatesGroup");
+    define(kOfxParamTypePushButton, "downloadModels", "Download Models", "Download and pack model weights (~2.4 GB).", "updatesGroup");
 
     // Hidden internal parameters
     p = define(kOfxParamTypeInteger, "refresh", "Cache generation", "Refreshes the host when cached frames change.");
@@ -1673,7 +1673,7 @@ OfxStatus dispatch(const char* action, OfxImageEffectHandle effect, OfxPropertyS
             std::shared_ptr<ckn::Keyer> eng;
             { std::lock_guard lock(inst.mutex); eng = inst.engine; }
             if (eng) eng->park();
-            inst.setStatus("VRAM released (session parked)");
+            inst.setStatus("VRAM released");
         } else if (!std::strcmp(name, "clearCache") && !inst.processing.load() && !inst.armedProcess.load()) {
             const auto nodeDir = inst.nodeCacheDir(time, false);
             inst.replaceShot(nullptr);
@@ -1688,10 +1688,10 @@ OfxStatus dispatch(const char* action, OfxImageEffectHandle effect, OfxPropertyS
             const auto updater = locateUpdaterExe();
             if (!updater) {
                 inst.updaterBusy.store(false);
-                param->paramSetValue(inst.updateStatus, "Portable mode — run CorridorKeySetup.exe to enable auto-updates");
+                param->paramSetValue(inst.updateStatus, "Run CorridorKeySetup.exe to enable updates");
                 return kOfxStatOK;
             }
-            param->paramSetValue(inst.updateStatus, doInstall ? "Downloading & verifying update..." : "Checking GitHub Releases...");
+            param->paramSetValue(inst.updateStatus, doInstall ? "Downloading update..." : "Checking for updates...");
             std::thread oldThread;
             {
                 std::lock_guard lock(inst.updaterMutex);
@@ -1702,16 +1702,16 @@ OfxStatus dispatch(const char* action, OfxImageEffectHandle effect, OfxPropertyS
                         const auto res = runUpdaterHidden(updater, doInstall ? L"--update --quiet" : L"--check --quiet");
                         const auto st = parseKeyValue(res.output, "STATUS");
                         if (st == "UP_TO_DATE") {
-                            finalMsg = "v" CKN_VERSION_STR " — up to date";
+                            finalMsg = "v" CKN_VERSION_STR " (up to date)";
                         } else if (st == "UPDATE_AVAILABLE") {
                             const auto lat = parseKeyValue(res.output, "LATEST");
-                            finalMsg = "Update available: v" + lat + " (click Install Update)";
+                            finalMsg = "v" + lat + " available (click Update)";
                         } else if (st == "UPDATED") {
                             const auto ver = parseKeyValue(res.output, "VERSION");
-                            finalMsg = "Updated to v" + ver + " — restart Resolve to apply";
+                            finalMsg = "Updated to v" + ver + " — restart Resolve";
                         } else {
                             const auto msg = parseKeyValue(res.output, "MESSAGE");
-                            finalMsg = msg.empty() ? ("Updater failed (exit " + std::to_string(res.exitCode) + ")") : msg;
+                            finalMsg = msg.empty() ? ("Update error (code " + std::to_string(res.exitCode) + ")") : msg;
                         }
                     } catch (const std::exception& err) {
                         finalMsg = err.what();
@@ -1724,11 +1724,11 @@ OfxStatus dispatch(const char* action, OfxImageEffectHandle effect, OfxPropertyS
         } else if (!std::strcmp(name, "downloadModels")) {
             const auto updater = locateUpdaterExe();
             if (!updater) {
-                param->paramSetValue(inst.updateStatus, "CorridorKeyUpdater.exe not found — run CorridorKeySetup.exe");
+                param->paramSetValue(inst.updateStatus, "Updater not found (run CorridorKeySetup.exe)");
             } else if (launchUpdaterConsole(*updater, L"--install-models")) {
-                param->paramSetValue(inst.updateStatus, "Model downloader opened in console window...");
+                param->paramSetValue(inst.updateStatus, "Downloading models in console window...");
             } else {
-                param->paramSetValue(inst.updateStatus, "Could not launch model downloader");
+                param->paramSetValue(inst.updateStatus, "Could not launch updater");
             }
         } else if (!std::strcmp(name, "Source") || !std::strcmp(name, "AlphaHint")) {
             inst.replaceShot(nullptr);

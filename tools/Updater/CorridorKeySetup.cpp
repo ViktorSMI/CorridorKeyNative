@@ -691,37 +691,37 @@ void installAndOptimizeModels(const fs::path& modelsDir, const std::wstring& pro
     if (!quiet) std::cout << "\nModels ready in: " << modelsDir.string() << " (~2.38 GiB BF16)\n";
 }
 
-void warnIfAdminDuplicateExists(bool quiet) {
+void warnIfDuplicateExists(bool quiet) {
     if (quiet) return;
     std::error_code ec;
-    const fs::path adminBundle = L"C:\\Program Files\\Common Files\\OFX\\Plugins\\CorridorKeyNative.ofx.bundle";
-    if (fs::exists(adminBundle, ec)) {
-        std::cout << "\n[!] Notice: an older admin copy still exists at:\n    "
-                  << adminBundle.string()
-                  << "\n    Delete that folder once so DaVinci Resolve loads only the user-level auto-updating plugin.\n";
+    const fs::path systemBundle = L"C:\\Program Files\\Common Files\\OFX\\Plugins\\CorridorKeyNative.ofx.bundle";
+    if (fs::exists(systemBundle, ec)) {
+        std::cout << "\nNote: another copy exists at:\n  "
+                  << systemBundle.string()
+                  << "\nRemove it to avoid duplicate plugins in DaVinci Resolve.\n";
     }
 }
 
 void printUsage() {
-    std::cout << "CorridorKey Native Setup & Updater v" << CKN_VERSION_STR << "\n"
+    std::cout << "CorridorKey Native Setup v" << CKN_VERSION_STR << "\n"
               << "Usage:\n"
-              << "  CorridorKeySetup.exe                         Interactive non-admin install / update\n"
-              << "  CorridorKeySetup.exe --check                 Check GitHub Releases for a newer core\n"
-              << "  CorridorKeySetup.exe --update                Download & activate latest CorridorKeyCore\n"
-              << "  CorridorKeySetup.exe --install-local <dir>   Install local .ofx + Core DLL without network\n"
-              << "  CorridorKeySetup.exe --install-models        Download upstream weights & optimize to BF16\n"
-              << "  CorridorKeySetup.exe --uninstall             Unregister user OFX_PLUGIN_PATH\n"
+              << "  CorridorKeySetup.exe                         Install or update\n"
+              << "  CorridorKeySetup.exe --check                 Check for updates\n"
+              << "  CorridorKeySetup.exe --update                Download and install the latest version\n"
+              << "  CorridorKeySetup.exe --install-local <dir>   Install from a local build folder\n"
+              << "  CorridorKeySetup.exe --install-models        Download and pack model weights (BF16)\n"
+              << "  CorridorKeySetup.exe --uninstall             Remove from OFX_PLUGIN_PATH\n"
               << "Options:\n"
-              << "  --repo <owner/repo>    GitHub repository for releases\n"
+              << "  --repo <owner/repo>    GitHub repository\n"
               << "  --version <X.Y.Z>      Version tag for --install-local\n"
-              << "  --install-dir <dir>    Override %LOCALAPPDATA%\\CorridorKeyNative\n"
-              << "  --models-dir <dir>     Override models output folder\n"
+              << "  --install-dir <dir>    Install folder (default: %LOCALAPPDATA%\\CorridorKeyNative)\n"
+              << "  --models-dir <dir>     Models folder\n"
               << "  --proxy <url>          HTTP/HTTPS proxy (e.g. http://127.0.0.1:7890)\n"
-              << "  --skip-models          Do not prompt/download models during install\n"
-              << "  --force-models         Re-download and re-optimize models even if present\n"
-              << "  --keep-raw             Keep original FP32 upstream downloads\n"
-              << "  --purge-models         Also delete models/ during --uninstall\n"
-              << "  --quiet                Non-interactive machine-readable output\n";
+              << "  --skip-models          Skip model check during install\n"
+              << "  --force-models         Re-download and re-pack models\n"
+              << "  --keep-raw             Keep original FP32 files after packing\n"
+              << "  --purge-models         Also remove models/ during --uninstall\n"
+              << "  --quiet                Machine-readable output\n";
 }
 
 } // namespace
@@ -827,7 +827,7 @@ int wmain(int argc, wchar_t** argv) {
             activateCoreVersion(root, ver, coreSrc, quiet);
             copySelfAsUpdater(root);
             if (!noEnv) updateUserOfxPluginPath(root / L"ofx", false, quiet);
-            warnIfAdminDuplicateExists(quiet);
+            warnIfDuplicateExists(quiet);
             if (doInstallModels) installAndOptimizeModels(modelsDir, proxy, forceModels, keepRaw, quiet);
             if (quiet) std::cout << "STATUS=INSTALLED\nVERSION=" << ver << "\n";
             else std::cout << "\nInstalled v" << ver << " into " << root.string() << "\n";
@@ -870,7 +870,7 @@ int wmain(int argc, wchar_t** argv) {
                 if (!latest.shimSha256.empty() && sha256FileHex(shimTmp) != latest.shimSha256)
                     throw std::runtime_error("SHA-256 verification failed for OFX shim");
                 installShimFile(shimTmp, root, quiet);
-                updateUserOfxPluginPath(root / L"ofx", false, quiet);
+                if (!noEnv) updateUserOfxPluginPath(root / L"ofx", false, quiet);
             }
             activateCoreVersion(root, latest.version, coreDll, quiet);
             copySelfAsUpdater(root);
@@ -885,11 +885,9 @@ int wmain(int argc, wchar_t** argv) {
             return 0;
         }
 
-        // Default interactive install / update flow (double-click).
-        std::cout << "==============================================\n";
-        std::cout << "  CorridorKey Native Installer v" << CKN_VERSION_STR << "\n";
-        std::cout << "  Non-admin user install -> " << root.string() << "\n";
-        std::cout << "==============================================\n\n";
+        // Default interactive install / update flow.
+        std::cout << "CorridorKey Native v" << CKN_VERSION_STR << "\n"
+                  << "Install folder: " << root.string() << "\n\n";
 
         const fs::path selfDir = exePath().parent_path();
         std::error_code ec;
@@ -900,7 +898,7 @@ int wmain(int argc, wchar_t** argv) {
             installShimFile(selfDir / L"CorridorKeyNative.ofx", root, false);
             activateCoreVersion(root, ver, selfDir / L"CorridorKeyCore.dll", false);
             copySelfAsUpdater(root);
-            updateUserOfxPluginPath(root / L"ofx", false, false);
+            if (!noEnv) updateUserOfxPluginPath(root / L"ofx", false, false);
         } else if (!repo.empty()) {
             const auto latest = fetchLatestRelease(repo, proxy);
             const fs::path tmpDir = root / L"core" / L"_staging";
@@ -921,7 +919,7 @@ int wmain(int argc, wchar_t** argv) {
             }
             activateCoreVersion(root, latest.version, extractDir / L"CorridorKeyCore.dll", false);
             copySelfAsUpdater(root);
-            updateUserOfxPluginPath(root / L"ofx", false, false);
+            if (!noEnv) updateUserOfxPluginPath(root / L"ofx", false, false);
             fs::remove_all(tmpDir, ec);
         } else {
             throw std::runtime_error("Place CorridorKeyNative.ofx & CorridorKeyCore.dll beside Setup, or pass --repo owner/repo");
@@ -929,27 +927,46 @@ int wmain(int argc, wchar_t** argv) {
 
         if (!skipModels) {
             if (hasReadyModels(modelsDir) && !forceModels) {
-                std::cout << "\nModels already installed in: " << modelsDir.string() << "\n";
-            } else {
-                bool downloadNow = true;
-                if (interactive) {
-                    std::cout << "\nAI model weights are not installed yet (~4.87 GB download from HuggingFace/Google -> optimized to 2.38 GiB BF16).\n"
-                              << "Download and optimize models now? [Y/n]: " << std::flush;
-                    std::string ans;
-                    std::getline(std::cin, ans);
-                    ans = toLowerAscii(ckn::versioning::trimAscii(ans));
-                    if (ans == "n" || ans == "no") downloadNow = false;
-                }
-                if (downloadNow) {
+                std::cout << "\nModels found in: " << modelsDir.string() << "\n";
+            } else if (interactive) {
+                std::cout << "\nModel weights were not found in " << modelsDir.string() << "\n"
+                          << "  [1] Download and pack models to BF16 (~4.9 GB download -> ~2.4 GB on disk)\n"
+                          << "  [2] Use an existing models folder\n"
+                          << "  [3] Skip (set Models Folder or download later inside Resolve)\n"
+                          << "Choice [3]: " << std::flush;
+                std::string ans;
+                std::getline(std::cin, ans);
+                ans = toLowerAscii(ckn::versioning::trimAscii(ans));
+                if (ans == "1") {
                     installAndOptimizeModels(modelsDir, proxy, forceModels, keepRaw, false);
+                } else if (ans == "2") {
+                    std::cout << "Path to folder with corridorkey_v2.safetensors & foundations.safetensors: " << std::flush;
+                    std::string folder;
+                    std::getline(std::cin, folder);
+                    folder = ckn::versioning::trimAscii(folder);
+                    if (folder.size() >= 2 && folder.front() == '"' && folder.back() == '"')
+                        folder = folder.substr(1, folder.size() - 2);
+                    const fs::path chosen = fs::path(utf8ToWide(folder));
+                    if (!folder.empty() && fs::is_directory(chosen, ec)) {
+                        ini.set("models_folder", folder);
+                        ini.save(settingsFile);
+                        std::cout << "Saved models folder: " << folder << "\n";
+                        if (!hasReadyModels(chosen)) {
+                            std::cout << "Note: expected model files were not found there yet.\n";
+                        }
+                    } else {
+                        std::cout << "Folder not found, skipped.\n";
+                    }
                 } else {
-                    std::cout << "Skipped models. You can run 'CorridorKeyUpdater.exe --install-models' anytime.\n";
+                    std::cout << "Skipped models.\n";
                 }
+            } else {
+                installAndOptimizeModels(modelsDir, proxy, forceModels, keepRaw, false);
             }
         }
 
-        warnIfAdminDuplicateExists(false);
-        std::cout << "\nDone! Restart DaVinci Resolve to use CorridorKey Native.\n";
+        warnIfDuplicateExists(false);
+        std::cout << "\nDone. Restart DaVinci Resolve to use CorridorKey Native.\n";
         if (interactive) {
             std::cout << "\nPress Enter to close...";
             std::string dummy;
