@@ -1,6 +1,8 @@
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include <Windows.h>
+#include <winhttp.h>
+#include <bcrypt.h>
 #include "Core/Version.h"
 #include "Engine/Common/Parallel.h"
 #include "Features/Keying/Keyer.h"
@@ -189,10 +191,240 @@ std::wstring wideAscii(std::string_view s) {
     return std::wstring(s.begin(), s.end());
 }
 
-UpdaterProcessResult runUpdaterCompat(const std::filesystem::path& exe, const std::wstring& baseArgs,
+std::wstring utf8ToWidePlugin(std::string_view s) {
+    if (s.empty()) return {};
+    const int n = MultiByteToWideChar(CP_UTF8, 0, s.data(), int(s.size()), nullptr, 0);
+    if (n <= 0) return {};
+    std::wstring w(size_t(n), L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, s.data(), int(s.size()), w.data(), n);
+    return w;
+}
+
+std::optional<std::string> extractJsonString(std::string_view json, std::string_view key) {
+    const std::string needle = "\"" + std::string(key) + "\"";
+    size_t pos = 0;
+    while ((pos = json.find(needle, pos)) != std::string_view::npos) {
+        pos += needle.size();
+        while (pos < json.size() && (json[pos] == ' ' || json[pos] == '\t' || json[pos] == '\r' || json[pos] == '\n')) ++pos;
+        if (pos >= json.size() || json[pos] != ':') continue;
+        ++pos;
+        while (pos < json.size() && (json[pos] == ' ' || json[pos] == '\t' || json[pos] == '\r' || json[pos] == '\n')) ++pos;
+        if (pos >= json.size() || json[pos] != '"') continue;
+        ++pos;
+        std::string val;
+        while (pos < json.size()) {
+            const char c = json[pos++];
+            if (c == '"') return val;
+            if (c == '\\' && pos < json.size()) {
+                const char esc = json[pos++];
+                if (esc == 'n') val.push_back('\n');
+                else if (esc == 'r') val.push_back('\r');
+                else if (esc == 't') val.push_back('\t');
+                else val.push_back(esc);
+            } else {
+                val.push_back(c);
+            }
+        }
+    }
+    return std::nullopt;
+}
+
+// Dynamic WinHTTP download + BCrypt SHA-256 so CorridorKeyCore.dll keeps static imports strictly KERNEL32.dll only.
+std::string dynamicHttpsGet(const std::string& urlUtf8, size_t maxBytes) {
+    static HMODULE wh = LoadLibraryExW(L"winhttp.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    if (!wh) throw std::runtime_error("winhttp.dll unavailable");
+    auto load = [&](auto& fn, const char* nm) -> bool {
+        fn = reinterpret_cast<std::remove_reference_t<decltype(fn)>>(GetProcAddress(wh, nm));
+        return fn != nullptr;
+    };
+    decltype(&WinHttpCrackUrl) crackFn = nullptr;
+    decltype(&WinHttpOpen) openFn = nullptr;
+    decltype(&WinHttpConnect) connectFn = nullptr;
+    decltype(&WinHttpOpenRequest) openReqFn = nullptr;
+    decltype(&WinHttpSetOption) setOptFn = nullptr;
+    decltype(&WinHttpSetTimeouts) setToFn = nullptr;
+    decltype(&WinHttpSendRequest) sendFn = nullptr;
+    decltype(&WinHttpReceiveResponse) recvFn = nullptr;
+    decltype(&WinHttpQueryHeaders) queryHdrFn = nullptr;
+    decltype(&WinHttpQueryDataAvailable) queryAvailFn = nullptr;
+    decltype(&WinHttpReadData) readFn = nullptr;
+    decltype(&WinHttpCloseHandle) closeFn = nullptr;
+    if (!load(crackFn, "WinHttpCrackUrl") || !load(openFn, "WinHttpOpen") || !load(connectFn, "WinHttpConnect") ||
+        !load(openReqFn, "WinHttpOpenRequest") || !load(setOptFn, "WinHttpSetOption") || !load(setToFn, "WinHttpSetTimeouts") ||
+        !load(sendFn, "WinHttpSendRequest") || !load(recvFn, "WinHttpReceiveResponse") || !load(queryHdrFn, "WinHttpQueryHeaders") ||
+        !load(queryAvailFn, "WinHttpQueryDataAvailable") || !load(readFn, "WinHttpReadData") || !load(closeFn, "WinHttpCloseHandle")) {
+        throw std::runtime_error("winhttp.dll exports missing");
+    }
+
+    const std::wstring urlW = utf8ToWidePlugin(urlUtf8);
+    URL_COMPONENTS uc{};
+    uc.dwStructSize = sizeof(uc);
+    uc.dwHostNameLength = DWORD(-1);
+    uc.dwUrlPathLength = DWORD(-1);
+    uc.dwExtraInfoLength = DWORD(-1);
+    if (!crackFn(urlW.c_str(), DWORD(urlW.size()), 0, &uc) || !uc.lpszHostName || !uc.dwHostNameLength)
+        throw std::runtime_error("Invalid update URL");
+    const std::wstring hostName(uc.lpszHostName, uc.dwHostNameLength);
+    std::wstring path = (uc.lpszUrlPath && uc.dwUrlPathLength) ? std::wstring(uc.lpszUrlPath, uc.dwUrlPathLength) : L"/";
+    if (uc.lpszExtraInfo && uc.dwExtraInfoLength) path.append(uc.lpszExtraInfo, uc.dwExtraInfoLength);
+    const bool https = (uc.nScheme == INTERNET_SCHEME_HTTPS);
+    const INTERNET_PORT port = uc.nPort ? uc.nPort : (https ? INTERNET_DEFAULT_HTTPS_PORT : INTERNET_DEFAULT_HTTP_PORT);
+    const std::wstring userAgent = L"CorridorKeyNative/" + wideAscii(CKN_VERSION_STR);
+
+    struct HandleGuard {
+        HINTERNET h = nullptr;
+        decltype(&WinHttpCloseHandle) close = nullptr;
+        ~HandleGuard() { if (h && close) close(h); }
+    };
+
+    for (int attempt = 0; attempt < 3; ++attempt) {
+        try {
+            HINTERNET hSess = openFn(userAgent.c_str(), WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+                                     WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+            if (!hSess) hSess = openFn(userAgent.c_str(), WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
+                                       WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+            HandleGuard sess{hSess, closeFn};
+            if (!sess.h) throw std::runtime_error("WinHttpOpen failed");
+            setToFn(sess.h, 8000, 8000, 15000, 20000);
+            DWORD protocols = WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2 | WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_3;
+            if (!setOptFn(sess.h, WINHTTP_OPTION_SECURE_PROTOCOLS, &protocols, sizeof(protocols))) {
+                protocols = WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2;
+                setOptFn(sess.h, WINHTTP_OPTION_SECURE_PROTOCOLS, &protocols, sizeof(protocols));
+            }
+            HandleGuard conn{connectFn(sess.h, hostName.c_str(), port, 0), closeFn};
+            if (!conn.h) throw std::runtime_error("WinHttpConnect failed");
+            HandleGuard req{openReqFn(conn.h, L"GET", path.c_str(), nullptr, WINHTTP_NO_REFERER,
+                                      WINHTTP_DEFAULT_ACCEPT_TYPES, https ? WINHTTP_FLAG_SECURE : 0), closeFn};
+            if (!req.h) throw std::runtime_error("WinHttpOpenRequest failed");
+            DWORD redir = WINHTTP_OPTION_REDIRECT_POLICY_ALWAYS;
+            setOptFn(req.h, WINHTTP_OPTION_REDIRECT_POLICY, &redir, sizeof(redir));
+            if (!sendFn(req.h, WINHTTP_NO_ADDITIONAL_HEADERS, 0, WINHTTP_NO_REQUEST_DATA, 0, 0, 0) ||
+                !recvFn(req.h, nullptr)) {
+                throw std::runtime_error("HTTPS request failed (" + std::to_string(GetLastError()) + ")");
+            }
+            DWORD status = 0, stSz = sizeof(status);
+            queryHdrFn(req.h, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                       WINHTTP_HEADER_NAME_BY_INDEX, &status, &stSz, WINHTTP_NO_HEADER_INDEX);
+            if (status >= 500 || status == 429) throw std::runtime_error("HTTP " + std::to_string(status));
+            if (status != 200) throw std::runtime_error("HTTP " + std::to_string(status) + " fetching updater");
+            std::string body;
+            std::vector<char> chunk(65536);
+            while (true) {
+                DWORD avail = 0;
+                if (!queryAvailFn(req.h, &avail)) throw std::runtime_error("WinHttpQueryDataAvailable failed");
+                if (avail == 0) break;
+                DWORD rd = 0;
+                if (!readFn(req.h, chunk.data(), std::min<DWORD>(avail, DWORD(chunk.size())), &rd))
+                    throw std::runtime_error("WinHttpReadData failed");
+                if (rd == 0) break;
+                if (body.size() + rd > maxBytes) throw std::runtime_error("Downloaded file exceeds size limit");
+                body.append(chunk.data(), rd);
+            }
+            return body;
+        } catch (const std::exception&) {
+            if (attempt + 1 >= 3) throw;
+            Sleep(350 * DWORD(attempt + 1));
+        }
+    }
+    throw std::runtime_error("HTTPS download failed");
+}
+
+std::string dynamicSha256Hex(std::string_view bytes) {
+    static HMODULE bc = LoadLibraryExW(L"bcrypt.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    if (!bc) throw std::runtime_error("bcrypt.dll unavailable");
+    auto load = [&](auto& fn, const char* nm) -> bool {
+        fn = reinterpret_cast<std::remove_reference_t<decltype(fn)>>(GetProcAddress(bc, nm));
+        return fn != nullptr;
+    };
+    decltype(&BCryptOpenAlgorithmProvider) openAlg = nullptr;
+    decltype(&BCryptCloseAlgorithmProvider) closeAlg = nullptr;
+    decltype(&BCryptCreateHash) createHash = nullptr;
+    decltype(&BCryptHashData) hashData = nullptr;
+    decltype(&BCryptFinishHash) finishHash = nullptr;
+    decltype(&BCryptDestroyHash) destroyHash = nullptr;
+    if (!load(openAlg, "BCryptOpenAlgorithmProvider") || !load(closeAlg, "BCryptCloseAlgorithmProvider") ||
+        !load(createHash, "BCryptCreateHash") || !load(hashData, "BCryptHashData") ||
+        !load(finishHash, "BCryptFinishHash") || !load(destroyHash, "BCryptDestroyHash")) {
+        throw std::runtime_error("bcrypt.dll exports missing");
+    }
+    BCRYPT_ALG_HANDLE alg = nullptr;
+    BCRYPT_HASH_HANDLE hash = nullptr;
+    struct Guard {
+        BCRYPT_ALG_HANDLE& a; BCRYPT_HASH_HANDLE& h;
+        decltype(&BCryptCloseAlgorithmProvider) ca; decltype(&BCryptDestroyHash) dh;
+        ~Guard() { if (h) dh(h); if (a) ca(a, 0); }
+    } g{alg, hash, closeAlg, destroyHash};
+    if (openAlg(&alg, BCRYPT_SHA256_ALGORITHM, nullptr, 0) < 0) throw std::runtime_error("BCryptOpenAlgorithmProvider failed");
+    if (createHash(alg, &hash, nullptr, 0, nullptr, 0, 0) < 0) throw std::runtime_error("BCryptCreateHash failed");
+    if (!bytes.empty() && hashData(hash, reinterpret_cast<PUCHAR>(const_cast<char*>(bytes.data())), ULONG(bytes.size()), 0) < 0)
+        throw std::runtime_error("BCryptHashData failed");
+    std::array<uint8_t, 32> digest{};
+    if (finishHash(hash, digest.data(), ULONG(digest.size()), 0) < 0) throw std::runtime_error("BCryptFinishHash failed");
+    static constexpr char kHex[] = "0123456789abcdef";
+    std::string out(64, '0');
+    for (size_t i = 0; i < 32; ++i) {
+        out[i * 2 + 0] = kHex[digest[i] >> 4];
+        out[i * 2 + 1] = kHex[digest[i] & 0x0f];
+    }
+    return out;
+}
+
+std::string configuredUpdateRepo();
+
+// Downloads and SHA-256 verifies the latest CorridorKeyUpdater.exe into %LOCALAPPDATA%\CorridorKeyNative\.
+std::optional<std::filesystem::path> bootstrapUpdaterExe() {
+    const auto appRoot = localAppDataInstallRoot();
+    if (appRoot.empty()) return std::nullopt;
+    const std::string repo = configuredUpdateRepo();
+    if (repo.empty() || repo.find('/') == std::string::npos) return std::nullopt;
+    const std::string manifest = dynamicHttpsGet("https://github.com/" + repo + "/releases/latest/download/latest.json", size_t(2) << 20);
+    const auto setupUrl = extractJsonString(manifest, "setup_url");
+    if (!setupUrl || setupUrl->empty()) return std::nullopt;
+    auto setupSha = extractJsonString(manifest, "setup_sha256").value_or("");
+    for (char& c : setupSha) if (c >= 'A' && c <= 'Z') c = char(c - 'A' + 'a');
+    const std::string exeBytes = dynamicHttpsGet(*setupUrl, size_t(16) << 20);
+    if (exeBytes.size() < 65536 || exeBytes[0] != 'M' || exeBytes[1] != 'Z') return std::nullopt;
+    if (!setupSha.empty() && dynamicSha256Hex(exeBytes) != setupSha) {
+        throw std::runtime_error("SHA-256 mismatch downloading CorridorKeyUpdater.exe");
+    }
+    std::error_code ec;
+    std::filesystem::create_directories(appRoot, ec);
+    const auto target = appRoot / L"CorridorKeyUpdater.exe";
+    const auto tmp = appRoot / L"CorridorKeyUpdater.exe.tmp";
+    const auto old = appRoot / L"CorridorKeyUpdater.exe.old";
+    {
+        std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
+        if (!out) return std::nullopt;
+        out.write(exeBytes.data(), std::streamsize(exeBytes.size()));
+        out.flush();
+        if (!out) return std::nullopt;
+    }
+    DeleteFileW(old.c_str());
+    if (std::filesystem::is_regular_file(target, ec)) {
+        MoveFileExW(target.c_str(), old.c_str(), MOVEFILE_REPLACE_EXISTING);
+    }
+    if (!MoveFileExW(tmp.c_str(), target.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+        DeleteFileW(tmp.c_str());
+        if (std::filesystem::is_regular_file(old, ec) && !std::filesystem::is_regular_file(target, ec)) {
+            MoveFileExW(old.c_str(), target.c_str(), MOVEFILE_REPLACE_EXISTING);
+        }
+        return std::nullopt;
+    }
+    DeleteFileW(old.c_str());
+    return target;
+}
+
+UpdaterProcessResult runUpdaterCompat(std::filesystem::path& exe, const std::wstring& baseArgs,
                                       const std::wstring& curVerArg, DWORD timeoutMs) {
     auto res = runUpdaterHidden(exe, baseArgs + curVerArg, timeoutMs);
     if (res.exitCode != 0 && res.output.find("Unknown option") != std::string::npos) {
+        // Older CorridorKeyUpdater.exe installed — try upgrading it automatically from GitHub first.
+        try {
+            if (auto upgraded = bootstrapUpdaterExe()) {
+                exe = *upgraded;
+                return runUpdaterHidden(exe, baseArgs + curVerArg, timeoutMs);
+            }
+        } catch (...) {}
         return runUpdaterHidden(exe, baseArgs, timeoutMs);
     }
     return res;
@@ -280,6 +512,14 @@ UserPrefs loadUserPrefs() {
         else if (!key.empty() && !val.empty()) prefs.extras.emplace_back(key, val);
     }
     return prefs;
+}
+
+std::string configuredUpdateRepo() {
+    const auto prefs = loadUserPrefs();
+    for (const auto& [k, v] : prefs.extras) {
+        if (k == "update_repo" && !v.empty()) return v;
+    }
+    return CKN_GITHUB_REPO;
 }
 
 void saveUserPrefs(const UserPrefs& prefs) {
@@ -1728,12 +1968,23 @@ OfxStatus dispatch(const char* action, OfxImageEffectHandle effect, OfxPropertyS
             inst.setStatus(msg, true);
         } else if (!std::strcmp(name, "checkUpdate") || !std::strcmp(name, "installUpdate")) {
             const bool doInstall = !std::strcmp(name, "installUpdate");
-            const auto updater = locateUpdaterExe();
+            auto updater = locateUpdaterExe();
+            if (!updater) {
+                param->paramSetValue(inst.updateStatus, "Downloading updater...");
+                try {
+                    updater = bootstrapUpdaterExe();
+                } catch (const std::exception& err) {
+                    param->paramSetValue(inst.updateStatus, err.what());
+                    showNativeDialog(std::string("Could not download CorridorKeyUpdater.exe:\n\n") + err.what(),
+                                     MB_OK | MB_ICONWARNING);
+                    return kOfxStatOK;
+                }
+            }
             if (!updater) {
                 const char* msg = "Run CorridorKeySetup.exe to enable updates";
                 param->paramSetValue(inst.updateStatus, msg);
                 showNativeDialog(
-                    "CorridorKeyUpdater.exe was not found.\n\nRun CorridorKeySetup.exe once to install the updater.",
+                    "CorridorKeyUpdater.exe was not found and could not be downloaded.\n\nRun CorridorKeySetup.exe once to install the updater.",
                     MB_OK | MB_ICONWARNING);
                 return kOfxStatOK;
             }
@@ -1809,7 +2060,11 @@ OfxStatus dispatch(const char* action, OfxImageEffectHandle effect, OfxPropertyS
                 }
             }
         } else if (!std::strcmp(name, "downloadModels")) {
-            const auto updater = locateUpdaterExe();
+            auto updater = locateUpdaterExe();
+            if (!updater) {
+                param->paramSetValue(inst.updateStatus, "Downloading updater...");
+                try { updater = bootstrapUpdaterExe(); } catch (...) {}
+            }
             if (!updater) {
                 param->paramSetValue(inst.updateStatus, "Updater not found (run CorridorKeySetup.exe)");
                 showNativeDialog(
