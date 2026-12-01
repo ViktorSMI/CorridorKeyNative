@@ -1,0 +1,98 @@
+name: Build & Release
+
+on:
+  push:
+    branches: [ main, master ]
+    tags: [ 'v*' ]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-win64:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Compute semantic version
+        id: ver
+        shell: pwsh
+        run: |
+          $base = (Get-Content -LiteralPath VERSION -Raw).Trim()
+          $count = (git rev-list --count HEAD).Trim()
+          $sha = (git rev-parse --short=7 HEAD).Trim()
+          if ($env:GITHUB_REF_TYPE -eq 'tag' -and $env:GITHUB_REF_NAME -match '^v(\d+\.\d+\.\d+.*)$') {
+            $version = $Matches[1]
+          } else {
+            $version = "$base.$count"
+          }
+          "version=$version" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "tag=v$version" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "sha=$sha" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          Write-Host "Building version $version (commit $sha)"
+
+      - name: Install minimal CUDA 12.8 toolkit (nvcc + ptxas for sm_80 & sm_120)
+        uses: Jimver/cuda-toolkit@v0.2.36
+        with:
+          cuda: '12.8.0'
+          method: 'network'
+          sub-packages: '["nvcc", "cudart"]'
+          use-github-cache: true
+
+      - name: Build, verify imports, run CPU unit tests & package
+        shell: pwsh
+        run: |
+          pwsh -NoProfile -ExecutionPolicy Bypass -File .\Build.ps1 `
+            -CpuChecksOnly -Tools -Package -VerifyImports `
+            -Version "${{ steps.ver.outputs.version }}" `
+            -Repo "${{ github.repository }}"
+
+      - name: Upload workflow artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: CorridorKeyNative-v${{ steps.ver.outputs.version }}-win64
+          path: dist/*
+          retention-days: 30
+
+      - name: Publish GitHub Release
+        if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master' || startsWith(github.ref, 'refs/tags/v'))
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $tag = "${{ steps.ver.outputs.tag }}"
+          $ver = "${{ steps.ver.outputs.version }}"
+          $sha = "${{ steps.ver.outputs.sha }}"
+          $subject = (git log -1 --pretty=%s).Trim()
+          $notes = @"
+          ## CorridorKey Native $tag
+
+          - **Commit**: ``$sha`` — $subject
+          - **Static DLL imports verified**: ``KERNEL32.dll`` only (``CorridorKeyNative.ofx`` & ``CorridorKeyCore.dll``)
+          - **GPU targets**: ``sm_80`` (Ampere / Ada) + ``sm_120`` (Blackwell)
+
+          ### Installation (No Admin Required)
+          1. Download ``CorridorKeySetup-v$ver-win64.exe`` (or ``CorridorKeySetup-v$ver-win64.zip``) and run it.
+          2. It installs into ``%LOCALAPPDATA%\CorridorKeyNative``, registers user-level ``OFX_PLUGIN_PATH``, and automatically downloads & optimizes official model weights to BF16 (~2.4 GiB).
+          3. Future updates install in one click right inside DaVinci Resolve (**Updates & Models -> Install Update**, ~1.5 MiB).
+          "@
+          $notesFile = Join-Path $env:RUNNER_TEMP 'release-notes.md'
+          [IO.File]::WriteAllText($notesFile, $notes, [Text.UTF8Encoding]::new($false))
+
+          $files = Get-ChildItem -LiteralPath dist -File | ForEach-Object { $_.FullName }
+          $existing = gh release view $tag 2>$null
+          if ($LASTEXITCODE -eq 0) {
+            gh release upload $tag @files --clobber
+            gh release edit $tag --title "CorridorKey Native $tag" --notes-file $notesFile --latest
+          } else {
+            gh release create $tag @files --title "CorridorKey Native $tag" --notes-file $notesFile --latest
+          }

@@ -1,0 +1,6 @@
+OpenFX C API headers (version 1.4 / GPU Render extension)
+Copyright OpenFX and contributors to the OpenFX project.
+Copyright (c) The Open Effects Association Ltd.
+SPDX-License-Identifier: BSD-3-Clause
+
+See individual header files in include/ for full license notices.

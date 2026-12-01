@@ -1,0 +1,1755 @@
+#define WIN32_LEAN_AND_MEAN
+#define NOMINMAX
+#include <Windows.h>
+#include "Core/Version.h"
+#include "Engine/Common/Parallel.h"
+#include "Features/Keying/Keyer.h"
+#include "Features/Keying/ShotCache.h"
+#include <ofxCore.h>
+#include <ofxGPURender.h>
+#include <ofxImageEffect.h>
+#include <ofxParam.h>
+#include <ofxProperty.h>
+#include <ofxMessage.h>
+#include <ofxProgress.h>
+#include <ofxTimeLine.h>
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <cfloat>
+#include <chrono>
+#include <cmath>
+#include <condition_variable>
+#include <cstdio>
+#include <cstring>
+#include <deque>
+#include <filesystem>
+#include <fstream>
+#include <map>
+#include <mutex>
+#include <optional>
+#include <stdexcept>
+#include <string>
+#include <thread>
+
+namespace {
+OfxHost* host = nullptr;
+const OfxPropertySuiteV1* prop = nullptr;
+const OfxImageEffectSuiteV1* fx = nullptr;
+const OfxParameterSuiteV1* param = nullptr;
+const OfxMessageSuiteV2* message = nullptr;
+const OfxProgressSuiteV2* progress = nullptr;
+const OfxTimeLineSuiteV1* timeline = nullptr;
+int moduleAnchor;
+std::atomic<uint64_t> nodeIdCounter{1};
+
+constexpr float kEmptyCarryMax = 0.05f;
+constexpr int kDefaultIdleParkSeconds = 60;
+
+void check(OfxStatus status, const char* operation) {
+    if (status != kOfxStatOK) throw std::runtime_error(std::string(operation) + " (OFX " + std::to_string(status) + ")");
+}
+std::filesystem::path localAppDataInstallRoot() {
+    wchar_t buf[32768]{};
+    const DWORD n = GetEnvironmentVariableW(L"LOCALAPPDATA", buf, 32768);
+    if (n > 0 && n < 32768) return std::filesystem::path(buf) / L"CorridorKeyNative";
+    return {};
+}
+
+std::filesystem::path projectRoot() {
+    HMODULE module = nullptr;
+    GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                      reinterpret_cast<const wchar_t*>(&moduleAnchor), &module);
+    wchar_t file[32768]{};
+    if (module && GetModuleFileNameW(module, file, 32768)) {
+        auto dir = std::filesystem::path(file).parent_path();
+        for (int level = 0; level < 8 && !dir.empty(); ++level, dir = dir.parent_path()) {
+            std::error_code ec;
+            if (std::filesystem::is_directory(dir / "models", ec)) return dir;
+        }
+    }
+    if (const auto appRoot = localAppDataInstallRoot(); !appRoot.empty()) {
+        std::error_code ec;
+        if (std::filesystem::is_directory(appRoot / "models", ec)) return appRoot;
+    }
+    throw std::runtime_error("Models not found. Run Download & Optimize Models under Updates & Models, or set Models Folder under Files & Cache.");
+}
+
+std::optional<std::filesystem::path> locateUpdaterExe() {
+    std::error_code ec;
+    if (const auto appRoot = localAppDataInstallRoot(); !appRoot.empty()) {
+        const auto p = appRoot / L"CorridorKeyUpdater.exe";
+        if (std::filesystem::is_regular_file(p, ec)) return p;
+    }
+    HMODULE module = nullptr;
+    GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                      reinterpret_cast<const wchar_t*>(&moduleAnchor), &module);
+    wchar_t file[32768]{};
+    if (module && GetModuleFileNameW(module, file, 32768)) {
+        auto dir = std::filesystem::path(file).parent_path();
+        for (int level = 0; level < 6 && !dir.empty(); ++level, dir = dir.parent_path()) {
+            for (const wchar_t* name : {L"CorridorKeyUpdater.exe", L"CorridorKeySetup.exe"}) {
+                const auto p = dir / name;
+                if (std::filesystem::is_regular_file(p, ec)) return p;
+                const auto b = dir / L"bin" / name;
+                if (std::filesystem::is_regular_file(b, ec)) return b;
+            }
+        }
+    }
+    return std::nullopt;
+}
+
+struct UpdaterProcessResult {
+    DWORD exitCode = 1;
+    std::string output;
+};
+
+UpdaterProcessResult runUpdaterHidden(const std::filesystem::path& exe, const std::wstring& args) {
+    SECURITY_ATTRIBUTES sa{sizeof(SECURITY_ATTRIBUTES), nullptr, TRUE};
+    HANDLE readPipe = nullptr, writePipe = nullptr;
+    if (!CreatePipe(&readPipe, &writePipe, &sa, 0)) {
+        throw std::runtime_error("Cannot create updater pipe");
+    }
+    SetHandleInformation(readPipe, HANDLE_FLAG_INHERIT, 0);
+
+    STARTUPINFOW si{};
+    si.cb = sizeof(si);
+    si.dwFlags = STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW;
+    si.hStdOutput = writePipe;
+    si.hStdError = writePipe;
+    si.wShowWindow = SW_HIDE;
+
+    PROCESS_INFORMATION pi{};
+    std::wstring cmd = L"\"" + exe.wstring() + L"\" " + args;
+    const BOOL ok = CreateProcessW(exe.c_str(), cmd.data(), nullptr, nullptr, TRUE,
+                                   CREATE_NO_WINDOW, nullptr, exe.parent_path().c_str(), &si, &pi);
+    CloseHandle(writePipe);
+    if (!ok) {
+        CloseHandle(readPipe);
+        throw std::runtime_error("Cannot launch CorridorKeyUpdater.exe");
+    }
+
+    std::string captured;
+    char buf[1024];
+    DWORD bytesRead = 0;
+    while (ReadFile(readPipe, buf, sizeof(buf), &bytesRead, nullptr) && bytesRead > 0) {
+        captured.append(buf, bytesRead);
+    }
+    CloseHandle(readPipe);
+    WaitForSingleObject(pi.hProcess, 120000);
+    DWORD exitCode = 1;
+    GetExitCodeProcess(pi.hProcess, &exitCode);
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    return {exitCode, std::move(captured)};
+}
+
+bool launchUpdaterConsole(const std::filesystem::path& exe, const std::wstring& args) {
+    STARTUPINFOW si{};
+    si.cb = sizeof(si);
+    PROCESS_INFORMATION pi{};
+    std::wstring cmd = L"\"" + exe.wstring() + L"\" " + args;
+    const BOOL ok = CreateProcessW(exe.c_str(), cmd.data(), nullptr, nullptr, FALSE,
+                                   CREATE_NEW_CONSOLE, nullptr, exe.parent_path().c_str(), &si, &pi);
+    if (!ok) return false;
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    return true;
+}
+
+std::string parseKeyValue(std::string_view text, std::string_view key) {
+    size_t pos = 0;
+    while (pos < text.size()) {
+        const size_t eol = text.find('\n', pos);
+        auto line = (eol == std::string_view::npos) ? text.substr(pos) : text.substr(pos, eol - pos);
+        if (!line.empty() && line.back() == '\r') line.remove_suffix(1);
+        if (line.size() > key.size() + 1 && line.starts_with(key) && line[key.size()] == '=') {
+            return std::string(line.substr(key.size() + 1));
+        }
+        if (eol == std::string_view::npos) break;
+        pos = eol + 1;
+    }
+    return {};
+}
+
+std::string trimPathUtf8(std::string s) {
+    auto isSpace = [](unsigned char c) { return c == ' ' || c == '\t' || c == '\r' || c == '\n'; };
+    while (!s.empty() && isSpace(static_cast<unsigned char>(s.front()))) s.erase(s.begin());
+    while (!s.empty() && isSpace(static_cast<unsigned char>(s.back()))) s.pop_back();
+    if (s.size() >= 2 && ((s.front() == '"' && s.back() == '"') || (s.front() == '\'' && s.back() == '\''))) {
+        s = s.substr(1, s.size() - 2);
+        while (!s.empty() && isSpace(static_cast<unsigned char>(s.front()))) s.erase(s.begin());
+        while (!s.empty() && isSpace(static_cast<unsigned char>(s.back()))) s.pop_back();
+    }
+    return s;
+}
+
+std::filesystem::path pathFromUtf8(const std::string& s) {
+    return std::filesystem::path(std::u8string_view(reinterpret_cast<const char8_t*>(s.data()), s.size()));
+}
+
+std::filesystem::path userPrefsFilePath() {
+    wchar_t buf[32768]{};
+    const DWORD n = GetEnvironmentVariableW(L"LOCALAPPDATA", buf, 32768);
+    if (n > 0 && n < 32768) return std::filesystem::path(buf) / L"CorridorKeyNative" / L"settings.ini";
+    return std::filesystem::temp_directory_path() / L"CorridorKeyNative" / L"settings.ini";
+}
+
+struct UserPrefs {
+    std::string modelsFolder;
+    std::string cacheFolder;
+    std::vector<std::pair<std::string, std::string>> extras;
+};
+
+std::mutex& prefsMutex() {
+    static std::mutex m;
+    return m;
+}
+
+UserPrefs loadUserPrefs() {
+    std::lock_guard lock(prefsMutex());
+    UserPrefs prefs;
+    std::error_code ec;
+    const auto file = userPrefsFilePath();
+    if (!std::filesystem::is_regular_file(file, ec)) return prefs;
+    std::ifstream in(file, std::ios::binary);
+    if (!in) return prefs;
+    std::string line;
+    while (std::getline(in, line)) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        const auto eq = line.find('=');
+        if (eq == std::string::npos) continue;
+        const auto key = line.substr(0, eq);
+        const auto val = trimPathUtf8(line.substr(eq + 1));
+        if (key == "models_folder") prefs.modelsFolder = val;
+        else if (key == "cache_folder") prefs.cacheFolder = val;
+        else if (!key.empty() && !val.empty()) prefs.extras.emplace_back(key, val);
+    }
+    return prefs;
+}
+
+void saveUserPrefs(const UserPrefs& prefs) {
+    std::lock_guard lock(prefsMutex());
+    std::error_code ec;
+    const auto file = userPrefsFilePath();
+    std::filesystem::create_directories(file.parent_path(), ec);
+    const auto tmp = file.parent_path() / (file.filename().wstring() + L".tmp");
+    {
+        std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
+        if (!out) return;
+        if (!prefs.modelsFolder.empty()) out << "models_folder=" << prefs.modelsFolder << "\n";
+        if (!prefs.cacheFolder.empty()) out << "cache_folder=" << prefs.cacheFolder << "\n";
+        for (const auto& [k, v] : prefs.extras) {
+            if (!k.empty() && !v.empty()) out << k << "=" << v << "\n";
+        }
+        out.flush();
+        if (!out) return;
+    }
+    MoveFileExW(tmp.c_str(), file.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH);
+}
+
+void updateSavedModelsFolder(const std::string& folder) {
+    auto prefs = loadUserPrefs();
+    if (prefs.modelsFolder == folder) return;
+    prefs.modelsFolder = folder;
+    saveUserPrefs(prefs);
+}
+
+void updateSavedCacheFolder(const std::string& folder) {
+    auto prefs = loadUserPrefs();
+    if (prefs.cacheFolder == folder) return;
+    prefs.cacheFolder = folder;
+    saveUserPrefs(prefs);
+}
+std::string mintNodeId() {
+    LARGE_INTEGER pc{};
+    QueryPerformanceCounter(&pc);
+    const uint64_t seq = nodeIdCounter.fetch_add(1, std::memory_order_relaxed);
+    const uint64_t v = (uint64_t(pc.QuadPart) * 0x9e3779b97f4a7c15ull)
+        ^ (uint64_t(GetCurrentProcessId()) << 32) ^ (seq * 0xbf58476d1ce4e5b9ull);
+    char buf[32];
+    std::snprintf(buf, sizeof(buf), "node-%016llx", static_cast<unsigned long long>(v));
+    return buf;
+}
+bool isSafeNodeId(std::string_view id) {
+    if (id.empty() || id.size() > 64) return false;
+    for (char ch : id) {
+        const bool ok = (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z')
+            || (ch >= '0' && ch <= '9') || ch == '-' || ch == '_';
+        if (!ok) return false;
+    }
+    return true;
+}
+int vramLimitChoiceToPercent(int choice) {
+    switch (choice) {
+        case 1: return 50;
+        case 2: return 60;
+        case 3: return 70;
+        case 4: return 80;
+        case 5: return 90;
+        default: return 0; // Auto
+    }
+}
+void setHost(OfxHost* value) { host = value; }
+bool loadSuites() {
+    if (!host) return false;
+    prop = static_cast<const OfxPropertySuiteV1*>(host->fetchSuite(host->host, kOfxPropertySuite, 1));
+    fx = static_cast<const OfxImageEffectSuiteV1*>(host->fetchSuite(host->host, kOfxImageEffectSuite, 1));
+    param = static_cast<const OfxParameterSuiteV1*>(host->fetchSuite(host->host, kOfxParameterSuite, 1));
+    message = static_cast<const OfxMessageSuiteV2*>(host->fetchSuite(host->host, kOfxMessageSuite, 2));
+    progress = static_cast<const OfxProgressSuiteV2*>(host->fetchSuite(host->host, kOfxProgressSuite, 2));
+    timeline = static_cast<const OfxTimeLineSuiteV1*>(host->fetchSuite(host->host, kOfxTimeLineSuite, 1));
+    return prop && fx && param;
+}
+
+struct Instance {
+    OfxImageEffectHandle effect = nullptr;
+    OfxImageClipHandle source = nullptr, output = nullptr, hint = nullptr;
+    OfxParamHandle outputMode = nullptr, inputLinear = nullptr, outputLinear = nullptr;
+    OfxParamHandle internalResolution = nullptr, alphaWhitePoint = nullptr, preserveOriginal = nullptr;
+    OfxParamHandle timeAwareness = nullptr, temporal = nullptr, hintMode = nullptr;
+    OfxParamHandle useReferenceFrame = nullptr, referenceFrame = nullptr;
+    OfxParamHandle strength = nullptr, internalStrength = nullptr;
+    OfxParamHandle despill = nullptr, despillMethod = nullptr, screenColorMode = nullptr, screenColor = nullptr;
+    OfxParamHandle sampleAutoBtn = nullptr;
+    OfxParamHandle modelFolder = nullptr, cacheFolder = nullptr, persistCache = nullptr, nodeIdParam = nullptr;
+    OfxParamHandle mode = nullptr, performance = nullptr, vramLimit = nullptr, status = nullptr, refresh = nullptr;
+    OfxParamHandle processBtn = nullptr, cancelBtn = nullptr;
+    OfxParamHandle customRange = nullptr, startFrame = nullptr, endFrame = nullptr;
+    OfxParamHandle updateStatus = nullptr;
+
+    std::shared_ptr<ckn::Keyer> engine;
+    std::filesystem::path lastModels;
+    std::shared_ptr<ckn::ShotCache> shot;
+    bool diskReloadAttempted = false;
+    std::mutex mutex;
+    std::mutex gpuLookMutex;
+    std::shared_ptr<ckn::GpuContext> lookGpu;
+    std::weak_ptr<ckn::GpuContext> lastGpuCtx;
+    std::weak_ptr<ckn::ShotCache> lastGpuShot;
+    int64_t lastGpuTime = INT64_MIN;
+    ckn::SourceStamp lastGpuStamp{};
+    int lastGpuW = 0, lastGpuH = 0;
+    ckn::GpuTensor lastGpuPredHalf4;
+    std::condition_variable processCv;
+    std::atomic<bool> armedProcess{false};
+    std::atomic<bool> processing{false};
+    std::atomic<bool> cancelRequested{false};
+    std::atomic<bool> initializing{true};
+    std::atomic<bool> updaterBusy{false};
+    std::mutex updaterMutex;
+    std::thread updaterThread;
+
+    ~Instance() {
+        std::thread toJoin;
+        {
+            std::lock_guard lock(updaterMutex);
+            toJoin = std::move(updaterThread);
+        }
+        if (toJoin.joinable()) toJoin.join();
+    }
+
+    explicit Instance(OfxImageEffectHandle value) : effect(value) {
+        check(fx->clipGetHandle(effect, "Source", &source, nullptr), "Source clip");
+        check(fx->clipGetHandle(effect, "Output", &output, nullptr), "Output clip");
+        if (fx->clipGetHandle(effect, "AlphaHint", &hint, nullptr) != kOfxStatOK) hint = nullptr;
+        OfxParamSetHandle set = nullptr; check(fx->getParamSet(effect, &set), "Parameter set");
+        for (const auto& item : {
+             std::pair{"output", &outputMode}, {"inputLinear", &inputLinear}, {"outputLinear", &outputLinear},
+             {"internalResolution", &internalResolution}, {"alphaWhitePoint", &alphaWhitePoint},
+             {"preserveOriginal", &preserveOriginal}, {"timeAwareness", &timeAwareness}, {"temporal", &temporal},
+             {"hintMode", &hintMode}, {"useReferenceFrame", &useReferenceFrame}, {"referenceFrame", &referenceFrame},
+             {"hintStrength", &strength}, {"internalHintStrength", &internalStrength},
+             {"despill", &despill}, {"despillMethod", &despillMethod},
+             {"screenColorMode", &screenColorMode}, {"screenColor", &screenColor},
+             {"sampleAutoColor", &sampleAutoBtn},
+             {"modelFolder", &modelFolder}, {"cacheFolder", &cacheFolder},
+             {"persistCache", &persistCache}, {"nodeId", &nodeIdParam},
+             {"mode", &mode}, {"performance", &performance}, {"vramLimit", &vramLimit},
+             {"process", &processBtn}, {"cancelProcess", &cancelBtn},
+             {"status", &status}, {"refresh", &refresh},
+             {"customRange", &customRange}, {"startFrame", &startFrame}, {"endFrame", &endFrame},
+             {"updateStatus", &updateStatus}})
+            check(param->paramGetHandle(set, item.first, item.second, nullptr), "Parameter handle");
+
+        const auto prefs = loadUserPrefs();
+        std::error_code ec;
+        if (!prefs.modelsFolder.empty() && text(modelFolder, 0.0).empty() &&
+            std::filesystem::is_directory(pathFromUtf8(prefs.modelsFolder), ec)) {
+            param->paramSetValue(modelFolder, prefs.modelsFolder.c_str());
+        }
+        if (!prefs.cacheFolder.empty() && text(cacheFolder, 0.0).empty()) {
+            param->paramSetValue(cacheFolder, prefs.cacheFolder.c_str());
+        }
+        initializing.store(false);
+    }
+    int integer(OfxParamHandle handle, double time) const { int value = 0; check(param->paramGetValueAtTime(handle, time, &value), "Read parameter"); return value; }
+    double real(OfxParamHandle handle, double time) const { double value = 0; check(param->paramGetValueAtTime(handle, time, &value), "Read parameter"); return value; }
+    std::array<float, 3> rgb(OfxParamHandle handle, double time) const {
+        double r = 0, g = 1, b = 0;
+        check(param->paramGetValueAtTime(handle, time, &r, &g, &b), "Read RGB parameter");
+        return {float(r), float(g), float(b)};
+    }
+    std::string text(OfxParamHandle handle, double time) const {
+        char* value = nullptr;
+        check(param->paramGetValueAtTime(handle, time, &value), "Read string parameter");
+        return value ? std::string(value) : std::string{};
+    }
+    ckn::Settings settings(double time) const {
+        ckn::Settings s;
+        s.inputLinear = integer(inputLinear, time) != 0;
+        s.outputLinear = integer(outputLinear, time) != 0;
+        s.alphaWhitePoint = integer(alphaWhitePoint, time) != 0;
+        s.preserveOriginal = integer(preserveOriginal, time) != 0;
+        s.hintStrength = float(real(strength, time));
+        s.internalHintStrength = float(real(internalStrength, time));
+        s.despill = float(real(despill, time));
+        s.despillMethod = static_cast<ckn::DespillMethod>(std::clamp(integer(despillMethod, time), 0, 2));
+        s.screenColorMode = static_cast<ckn::ScreenColorMode>(std::clamp(integer(screenColorMode, time), 0, 3));
+        s.screenColor = rgb(screenColor, time);
+        s.output = static_cast<ckn::Output>(std::clamp(integer(outputMode, time), 0, 4));
+        s.performance = static_cast<ckn::PerformanceMode>(std::clamp(integer(performance, time), 0, 2));
+        s.internalResolution = static_cast<ckn::InternalResolution>(std::clamp(integer(internalResolution, time), 0, 3));
+        s.gpuMemoryPercent = vramLimitChoiceToPercent(integer(vramLimit, time));
+        return s;
+    }
+    std::filesystem::path weightsFolder(double time) const {
+        const auto val = trimPathUtf8(text(modelFolder, time));
+        if (!val.empty()) return pathFromUtf8(val);
+        const auto prefs = loadUserPrefs();
+        std::error_code ec;
+        if (!prefs.modelsFolder.empty()) {
+            const auto saved = pathFromUtf8(prefs.modelsFolder);
+            if (std::filesystem::is_directory(saved, ec)) return saved;
+        }
+        return projectRoot() / "models";
+    }
+    std::filesystem::path cacheRootFolder(double time) const {
+        const auto val = trimPathUtf8(text(cacheFolder, time));
+        if (!val.empty()) return pathFromUtf8(val);
+        const auto prefs = loadUserPrefs();
+        if (!prefs.cacheFolder.empty()) return pathFromUtf8(prefs.cacheFolder);
+        return ckn::defaultCacheRoot();
+    }
+    std::string ensureNodeId(double time) const {
+        auto id = text(nodeIdParam, time);
+        if (isSafeNodeId(id)) return id;
+        id = mintNodeId();
+        param->paramSetValue(nodeIdParam, id.c_str());
+        return id;
+    }
+    std::filesystem::path nodeCacheDir(double time, bool createIdIfMissing) const {
+        if (integer(persistCache, time) == 0) return {};
+        std::string id = createIdIfMissing ? ensureNodeId(time) : text(nodeIdParam, time);
+        if (!isSafeNodeId(id)) return {};
+        return cacheRootFolder(time) / id;
+    }
+    std::shared_ptr<ckn::Keyer> keyer(const std::filesystem::path& models) {
+        std::lock_guard lock(mutex);
+        if (!engine || lastModels != models) {
+            engine = ckn::sharedKeyer(models);
+            engine->setIdleParkSeconds(kDefaultIdleParkSeconds);
+            lastModels = models;
+        }
+        return engine;
+    }
+    std::shared_ptr<ckn::ShotCache> cachedShot() {
+        std::lock_guard lock(mutex);
+        return shot;
+    }
+    void releaseGpuLookResources() {
+        std::lock_guard lock(gpuLookMutex);
+        lastGpuPredHalf4 = {};
+        lastGpuCtx.reset();
+        lastGpuShot.reset();
+        lastGpuTime = INT64_MIN;
+        lastGpuW = lastGpuH = 0;
+        lookGpu.reset();
+    }
+    std::shared_ptr<ckn::GpuContext> ensureLookGpu() {
+        std::shared_ptr<ckn::Keyer> eng;
+        { std::lock_guard lock(mutex); eng = engine; }
+        if (eng) {
+            if (auto eg = eng->gpuContext()) return eg;
+        }
+        std::lock_guard lock(gpuLookMutex);
+        if (!lookGpu) lookGpu = ckn::GpuContext::open(size_t(512) << 20);
+        return lookGpu;
+    }
+    void replaceShot(std::shared_ptr<ckn::ShotCache> value) {
+        {
+            std::lock_guard lock(mutex);
+            shot = std::move(value);
+            diskReloadAttempted = shot != nullptr;
+        }
+        std::lock_guard glock(gpuLookMutex);
+        lastGpuPredHalf4 = {};
+        lastGpuShot.reset();
+        lastGpuTime = INT64_MIN;
+    }
+    std::shared_ptr<ckn::ShotCache> loadOrGetShot(double time, const ckn::ShotSettings& key) {
+        std::lock_guard lock(mutex);
+        if (shot && shot->settings() == key) return shot;
+        if (diskReloadAttempted) return shot;
+        diskReloadAttempted = true;
+        const auto dir = nodeCacheDir(time, false);
+        if (dir.empty()) return shot;
+        if (auto loaded = ckn::ShotCache::loadPersistent(dir, key)) {
+            shot = std::move(loaded);
+        }
+        return shot;
+    }
+    void setActionButtons(bool busy) const {
+        auto setEnabled = [](OfxParamHandle h, bool enabled) {
+            if (!h) return;
+            OfxPropertySetHandle p = nullptr;
+            if (param->paramGetPropertySet(h, &p) == kOfxStatOK && p)
+                prop->propSetInt(p, kOfxParamPropEnabled, 0, enabled ? 1 : 0);
+        };
+        setEnabled(processBtn, !busy);
+        setEnabled(cancelBtn, busy);
+    }
+    void setStatus(const std::string& value, bool invalidate = false) const {
+        param->paramSetValue(status, value.c_str());
+        if (!invalidate) return;
+        int generation = 0;
+        param->paramGetValue(refresh, &generation);
+        param->paramSetValue(refresh, generation == INT_MAX ? 0 : generation + 1);
+    }
+    bool isSourceConnected() const {
+        OfxPropertySetHandle properties = nullptr;
+        if (fx->clipGetPropertySet(source, &properties) != kOfxStatOK) return false;
+        int connected = 0;
+        prop->propGetInt(properties, kOfxImageClipPropConnected, 0, &connected);
+        return connected != 0;
+    }
+    bool isThumbnailClip() const {
+        OfxPropertySetHandle properties = nullptr;
+        if (fx->clipGetPropertySet(source, &properties) != kOfxStatOK) return false;
+        int thumb = 0;
+        if (prop->propGetInt(properties, "kOfxImageClipPropThumbnail", 0, &thumb) == kOfxStatOK)
+            return thumb != 0;
+        return false;
+    }
+    bool hasHint() const {
+        if (!hint) return false;
+        OfxPropertySetHandle properties = nullptr;
+        if (fx->clipGetPropertySet(hint, &properties) != kOfxStatOK) return false;
+        int connected = 0; prop->propGetInt(properties, kOfxImageClipPropConnected, 0, &connected);
+        return connected != 0;
+    }
+    std::optional<std::array<double, 2>> sourceRange() const {
+        OfxPropertySetHandle properties = nullptr; double range[2]{};
+        if (fx->clipGetPropertySet(source, &properties) == kOfxStatOK &&
+            prop->propGetDoubleN(properties, kOfxImageEffectPropFrameRange, 2, range) == kOfxStatOK &&
+            std::isfinite(range[0]) && std::isfinite(range[1]) && range[0] <= range[1]) return std::array{range[0], range[1]};
+        return std::nullopt;
+    }
+    double frameTime(double time) const {
+        if (const auto range = sourceRange()) return std::clamp(time, (*range)[0], (*range)[1]);
+        return time;
+    }
+};
+Instance& instance(OfxImageEffectHandle effect) {
+    OfxPropertySetHandle properties = nullptr; void* pointer = nullptr;
+    check(fx->getPropertySet(effect, &properties), "Effect properties");
+    check(prop->propGetPointer(properties, kOfxPropInstanceData, 0, &pointer), "Effect instance");
+    if (!pointer) throw std::runtime_error("Effect instance is missing");
+    return *static_cast<Instance*>(pointer);
+}
+
+struct Image {
+    OfxPropertySetHandle handle = nullptr;
+    int bounds[4]{}, rowBytes = 0, channels = 0;
+    bool isCuda = false;
+    uint64_t devPtr = 0;
+    size_t byteSize = 0;
+    float* data = nullptr;
+    Image(OfxImageClipHandle clip, double time, bool cuda = false) : isCuda(cuda) {
+        check(fx->clipGetImage(clip, time, nullptr, &handle), "Fetch frame");
+        try {
+            char* depth = nullptr; char* components = nullptr; void* pointer = nullptr;
+            check(prop->propGetString(handle, kOfxImageEffectPropPixelDepth, 0, &depth), "Frame depth");
+            check(prop->propGetString(handle, kOfxImageEffectPropComponents, 0, &components), "Frame components");
+            if (!depth || std::strcmp(depth, kOfxBitDepthFloat)) throw std::runtime_error("Host must supply float32 frames");
+            if (!components) throw std::runtime_error("Host did not describe the image components");
+            channels = !std::strcmp(components, kOfxImageComponentRGBA) ? 4 : !std::strcmp(components, kOfxImageComponentRGB) ? 3 :
+                       !std::strcmp(components, kOfxImageComponentAlpha) ? 1 : 0;
+            check(prop->propGetIntN(handle, kOfxImagePropBounds, 4, bounds), "Frame bounds");
+            check(prop->propGetInt(handle, kOfxImagePropRowBytes, 0, &rowBytes), "Frame stride");
+            check(prop->propGetPointer(handle, kOfxImagePropData, 0, &pointer), "Frame pixels");
+            if (!channels || !pointer || width() <= 0 || height() <= 0 || width() > 16384 || height() > 16384 ||
+                std::abs(int64_t(rowBytes)) < int64_t(width()) * channels * 4) throw std::runtime_error("Invalid host image layout");
+            if (isCuda) {
+                if (rowBytes <= 0) throw std::runtime_error("Invalid CUDA image stride");
+                devPtr = reinterpret_cast<uintptr_t>(pointer);
+                byteSize = size_t(rowBytes) * size_t(height());
+            } else {
+                data = static_cast<float*>(pointer);
+            }
+        } catch (...) { fx->clipReleaseImage(handle); handle = nullptr; throw; }
+    }
+    ~Image() { if (handle) fx->clipReleaseImage(handle); }
+    Image(const Image&) = delete;
+    int width() const { return bounds[2] - bounds[0]; }
+    int height() const { return bounds[3] - bounds[1]; }
+    float* pixel(int x, int y) const {
+        return reinterpret_cast<float*>(reinterpret_cast<char*>(data) + ptrdiff_t(y - bounds[1]) * rowBytes) + ptrdiff_t(x - bounds[0]) * channels;
+    }
+    ckn::Frame read(bool premultiplied, ckn::GpuContext* gpu = nullptr) const {
+        if (channels < 3) throw std::runtime_error("Source must be RGB or RGBA");
+        const int w = width(), h = height();
+        ckn::Frame frame{w, h, std::vector<float>(size_t(w) * h * 4)};
+        if (isCuda) {
+            if (!gpu) throw std::runtime_error("CUDA image requires an active GPU context");
+            auto unpacked = gpu->empty({size_t(h), size_t(w), 4}, ckn::ScalarType::Float32);
+            ckn::gpuUnpackOfxSource(*gpu, devPtr, byteSize, rowBytes, w, h, channels, premultiplied, unpacked);
+            gpu->downloadBytes(unpacked, std::as_writable_bytes(std::span<float>(frame.rgba)));
+            return frame;
+        }
+        ckn::parallelFor(size_t(h), 32, [&](size_t yb, size_t ye) {
+            for (size_t y = yb; y < ye; ++y) {
+                const float* srcRow = pixel(bounds[0], bounds[3] - 1 - int(y));
+                float* dstRow = frame.rgba.data() + y * size_t(w) * 4;
+                if (channels == 4 && !premultiplied) {
+                    for (int x = 0; x < w; ++x) {
+                        const float* s = srcRow + size_t(x) * 4;
+                        float* d = dstRow + size_t(x) * 4;
+                        const float a = s[3];
+                        d[0] = s[0];
+                        d[1] = s[1];
+                        d[2] = s[2];
+                        d[3] = std::isfinite(a) ? std::clamp(a, 0.f, 1.f) : 0.f;
+                    }
+                } else {
+                    for (int x = 0; x < w; ++x) {
+                        const float* s = srcRow + size_t(x) * channels;
+                        float* d = dstRow + size_t(x) * 4;
+                        const float alpha = channels == 4
+                            ? (std::isfinite(s[3]) ? std::clamp(s[3], 0.f, 1.f) : 0.f)
+                            : 1.f;
+                        const float inv = premultiplied ? (alpha > 1e-8f ? 1.f / alpha : 0.f) : 1.f;
+                        d[0] = s[0] * inv;
+                        d[1] = s[1] * inv;
+                        d[2] = s[2] * inv;
+                        d[3] = alpha;
+                    }
+                }
+            }
+        });
+        return frame;
+    }
+    std::vector<float> readHint(ckn::GpuContext* gpu = nullptr) const {
+        const int w = width(), h = height();
+        std::vector<float> result(size_t(w) * h);
+        if (isCuda) {
+            if (!gpu) throw std::runtime_error("CUDA hint image requires an active GPU context");
+            auto unpacked = gpu->empty({size_t(h), size_t(w)}, ckn::ScalarType::Float32);
+            ckn::gpuUnpackOfxHint(*gpu, devPtr, byteSize, rowBytes, w, h, channels, unpacked);
+            gpu->downloadBytes(unpacked, std::as_writable_bytes(std::span<float>(result)));
+            return result;
+        }
+        ckn::parallelFor(size_t(h), 32, [&](size_t yb, size_t ye) {
+            for (size_t y = yb; y < ye; ++y) {
+                const float* srcRow = pixel(bounds[0], bounds[3] - 1 - int(y));
+                float* dstRow = result.data() + y * size_t(w);
+                if (channels == 1) {
+                    std::memcpy(dstRow, srcRow, size_t(w) * sizeof(float));
+                } else {
+                    for (int x = 0; x < w; ++x) dstRow[x] = srcRow[size_t(x) * channels];
+                }
+            }
+        });
+        return result;
+    }
+};
+bool premultiplied(OfxImageClipHandle clip) {
+    OfxPropertySetHandle properties = nullptr; char* value = nullptr;
+    return fx->clipGetPropertySet(clip, &properties) == kOfxStatOK &&
+           prop->propGetString(properties, kOfxImageEffectPropPreMultiplication, 0, &value) == kOfxStatOK &&
+           value && !std::strcmp(value, kOfxImagePreMultiplied);
+}
+
+OfxStatus describe(OfxImageEffectHandle effect) {
+    OfxPropertySetHandle properties = nullptr; check(fx->getPropertySet(effect, &properties), "Descriptor properties");
+    prop->propSetString(properties, kOfxPropLabel, 0, "CorridorKey Native");
+    prop->propSetString(properties, kOfxPropPluginDescription, 0, "Native C++/CUDA CorridorKey 2.0 green/blue/custom-screen keyer with temporal propagation, full look controls, and persistent EXR caching.");
+    prop->propSetString(properties, kOfxImageEffectPluginPropGrouping, 0, "CorridorKey Native");
+    prop->propSetString(properties, kOfxImageEffectPropSupportedContexts, 0, kOfxImageEffectContextFilter);
+    prop->propSetString(properties, kOfxImageEffectPropSupportedContexts, 1, kOfxImageEffectContextGeneral);
+    prop->propSetString(properties, kOfxImageEffectPropSupportedPixelDepths, 0, kOfxBitDepthFloat);
+    prop->propSetInt(properties, kOfxImageEffectPluginPropSingleInstance, 0, 0);
+    prop->propSetInt(properties, kOfxImageEffectPropSupportsTiles, 0, 0);
+    prop->propSetInt(properties, kOfxImageEffectPropSupportsMultiResolution, 0, 0);
+    prop->propSetInt(properties, kOfxImageEffectPropSupportsMultipleClipPARs, 0, 0);
+    prop->propSetInt(properties, kOfxImageEffectPluginPropFieldRenderTwiceAlways, 0, 0);
+    prop->propSetInt(properties, kOfxImageEffectPropTemporalClipAccess, 0, 1);
+    prop->propSetInt(properties, kOfxImageEffectPluginPropHostFrameThreading, 0, 0);
+    prop->propSetString(properties, kOfxImageEffectPluginRenderThreadSafety, 0, kOfxImageEffectRenderInstanceSafe);
+    prop->propSetString(properties, kOfxImageEffectPropClipPreferencesSlaveParam, 0, "output");
+    prop->propSetString(properties, kOfxImageEffectPropCudaRenderSupported, 0, "true");
+    prop->propSetString(properties, kOfxImageEffectPropCudaStreamSupported, 0, "false");
+    return kOfxStatOK;
+}
+OfxStatus describeContext(OfxImageEffectHandle effect) {
+    for (const char* name : {"Source", "Output", "AlphaHint"}) {
+        OfxPropertySetHandle clip = nullptr; check(fx->clipDefine(effect, name, &clip), "Define clip");
+        prop->propSetString(clip, kOfxImageEffectPropSupportedComponents, 0, kOfxImageComponentRGBA);
+        if (std::strcmp(name, "Output")) prop->propSetString(clip, kOfxImageEffectPropSupportedComponents, 1, kOfxImageComponentRGB);
+        if (!std::strcmp(name, "AlphaHint")) {
+            prop->propSetString(clip, kOfxImageEffectPropSupportedComponents, 2, kOfxImageComponentAlpha);
+            prop->propSetInt(clip, kOfxImageClipPropOptional, 0, 1);
+            prop->propSetInt(clip, kOfxImageClipPropIsMask, 0, 1);
+            prop->propSetString(clip, kOfxPropLabel, 0, "Alpha Hint");
+        }
+        prop->propSetInt(clip, kOfxImageEffectPropTemporalClipAccess, 0, 1);
+    }
+    OfxParamSetHandle set = nullptr; check(fx->getParamSet(effect, &set), "Descriptor parameters");
+    auto define = [&](const char* type, const char* name, const char* label, const char* hint, const char* parent = nullptr) {
+        OfxPropertySetHandle p = nullptr; check(param->paramDefine(set, type, name, &p), "Define parameter");
+        prop->propSetString(p, kOfxPropLabel, 0, label);
+        prop->propSetString(p, kOfxParamPropScriptName, 0, name);
+        prop->propSetString(p, kOfxParamPropHint, 0, hint);
+        if (parent) prop->propSetString(p, kOfxParamPropParent, 0, parent);
+        return p;
+    };
+
+    // Main controls
+    auto p = define(kOfxParamTypeChoice, "mode", "Mode", "Process renders and caches the shot. Live keys frames interactively as you scrub.");
+    prop->propSetString(p, kOfxParamPropChoiceOption, 0, "Process");
+    prop->propSetString(p, kOfxParamPropChoiceOption, 1, "Live");
+    prop->propSetInt(p, kOfxParamPropAnimates, 0, 0);
+
+    define(kOfxParamTypePushButton, "process", "Process Shot", "Process the clip or selected frame range in the background render thread without freezing the UI.");
+    p = define(kOfxParamTypePushButton, "cancelProcess", "Cancel", "Stop shot processing. Frames finished so far are kept.");
+    prop->propSetInt(p, kOfxParamPropEnabled, 0, 0);
+    p = define(kOfxParamTypeString, "status", "Status", "Shows processing status, GPU mode, and disk cache usage.");
+    prop->propSetString(p, kOfxParamPropStringMode, 0, kOfxParamStringIsLabel);
+    prop->propSetString(p, kOfxParamPropDefault, 0, "Ready to process");
+    prop->propSetInt(p, kOfxParamPropPersistant, 0, 0);
+    prop->propSetInt(p, kOfxParamPropEvaluateOnChange, 0, 0);
+    prop->propSetInt(p, kOfxParamPropAnimates, 0, 0);
+
+    p = define(kOfxParamTypeBoolean, "inputLinear", "Input is Linear?", "Enable for scene-linear footage. Leave off for display-coded sRGB/Rec.709.");
+    prop->propSetInt(p, kOfxParamPropDefault, 0, 0);
+    prop->propSetInt(p, kOfxParamPropAnimates, 0, 0);
+
+    p = define(kOfxParamTypeChoice, "internalResolution", "Internal Resolution", "Downscale before neural inference for faster preview/render, then upscale cleanly back to source size.");
+    for (int i = 0; const char* opt : {"Full", "Two Thirds", "Half", "Quarter"}) prop->propSetString(p, kOfxParamPropChoiceOption, i++, opt);
+    prop->propSetInt(p, kOfxParamPropDefault, 0, 0);
+    prop->propSetInt(p, kOfxParamPropAnimates, 0, 0);
+
+    // Time Awareness group
+    p = define(kOfxParamTypeGroup, "timeGroup", "Time Awareness", "Temporal consistency, Reference Frame anchor, and Alpha Hint propagation.");
+    prop->propSetInt(p, kOfxParamPropGroupOpen, 0, 1);
+
+    p = define(kOfxParamTypeBoolean, "timeAwareness", "Use Time Awareness?", "When off, each frame is keyed independently. When on, neighboring frames and carried mattes enforce temporal stability.", "timeGroup");
+    prop->propSetInt(p, kOfxParamPropDefault, 0, 1);
+    prop->propSetInt(p, kOfxParamPropAnimates, 0, 0);
+
+    p = define(kOfxParamTypeInteger, "temporal", "Temporal Radius", "Number of neighboring frames before and after each frame. More context uses more VRAM.", "timeGroup");
+    prop->propSetInt(p, kOfxParamPropDefault, 0, 1); prop->propSetInt(p, kOfxParamPropMin, 0, 0); prop->propSetInt(p, kOfxParamPropMax, 0, 8);
+    prop->propSetInt(p, kOfxParamPropDisplayMin, 0, 0); prop->propSetInt(p, kOfxParamPropDisplayMax, 0, 4);
+    prop->propSetInt(p, kOfxParamPropAnimates, 0, 0);
+
+    p = define(kOfxParamTypeChoice, "hintMode", "Hint Frames", "All Frames reads Alpha Hint at every frame. Single Frame reads Alpha Hint only at Reference Frame and propagates bidirectionally.", "timeGroup");
+    prop->propSetString(p, kOfxParamPropChoiceOption, 0, "All Frames");
+    prop->propSetString(p, kOfxParamPropChoiceOption, 1, "Single Frame");
+    prop->propSetInt(p, kOfxParamPropDefault, 0, 0);
+    prop->propSetInt(p, kOfxParamPropAnimates, 0, 0);
+
+    p = define(kOfxParamTypeBoolean, "useReferenceFrame", "Use Reference Frame", "Propagate temporal context forward and backward from the Reference Frame below.", "timeGroup");
+    prop->propSetInt(p, kOfxParamPropDefault, 0, 0);
+    prop->propSetInt(p, kOfxParamPropAnimates, 0, 0);
+
+    p = define(kOfxParamTypeInteger, "referenceFrame", "Reference Frame", "Anchor frame number from which bidirectional propagation starts.", "timeGroup");
+    prop->propSetInt(p, kOfxParamPropDefault, 0, 0);
+    prop->propSetInt(p, kOfxParamPropAnimates, 0, 0);
+
+    p = define(kOfxParamTypeDouble, "hintStrength", "Alpha Hint Strength", "How strongly the user Alpha Hint mask guides the key.", "timeGroup");
+    prop->propSetDouble(p, kOfxParamPropDefault, 0, 0.75); prop->propSetDouble(p, kOfxParamPropMin, 0, 0.0); prop->propSetDouble(p, kOfxParamPropMax, 0, 1.0);
+    prop->propSetDouble(p, kOfxParamPropDisplayMin, 0, 0.0); prop->propSetDouble(p, kOfxParamPropDisplayMax, 0, 1.0);
+    prop->propSetInt(p, kOfxParamPropAnimates, 0, 0);
+
+    p = define(kOfxParamTypeDouble, "internalHintStrength", "Internal Hint Strength", "Trust in the previous frame's predicted matte when carrying across the shot (0 disables carry).", "timeGroup");
+    prop->propSetDouble(p, kOfxParamPropDefault, 0, 0.95); prop->propSetDouble(p, kOfxParamPropMin, 0, 0.0); prop->propSetDouble(p, kOfxParamPropMax, 0, 1.0);
+    prop->propSetDouble(p, kOfxParamPropDisplayMin, 0, 0.0); prop->propSetDouble(p, kOfxParamPropDisplayMax, 0, 1.0);
+    prop->propSetInt(p, kOfxParamPropAnimates, 0, 0);
+
+    // Despill group
+    p = define(kOfxParamTypeGroup, "despillGroup", "Despill", "Color-aware screen spill removal (real-time, no re-render needed).");
+    prop->propSetInt(p, kOfxParamPropGroupOpen, 0, 1);
+
+    p = define(kOfxParamTypeChoice, "screenColorMode", "Despill Color", "Auto detects backing color from raw matte; Picked uses the eyedropper below.", "despillGroup");
+    for (int i = 0; const char* opt : {"Auto", "Green", "Blue", "Picked"}) prop->propSetString(p, kOfxParamPropChoiceOption, i++, opt);
+    prop->propSetInt(p, kOfxParamPropDefault, 0, 0);
+    prop->propSetInt(p, kOfxParamPropAnimates, 0, 0);
+
+    p = define(kOfxParamTypeRGB, "screenColor", "Picked Color",
+               "Screen backing color. Editing automatically switches Despill Color to Picked (raise Despill Amount > 0). In Resolve, enable OpenFX Overlay in the viewer or click the swatch -> Pick Screen Color.",
+               "despillGroup");
+    prop->propSetDouble(p, kOfxParamPropDefault, 0, 0.0);
+    prop->propSetDouble(p, kOfxParamPropDefault, 1, 1.0);
+    prop->propSetDouble(p, kOfxParamPropDefault, 2, 0.0);
+    prop->propSetDouble(p, kOfxParamPropMin, 0, -DBL_MAX);
+    prop->propSetDouble(p, kOfxParamPropMin, 1, -DBL_MAX);
+    prop->propSetDouble(p, kOfxParamPropMin, 2, -DBL_MAX);
+    prop->propSetDouble(p, kOfxParamPropMax, 0, DBL_MAX);
+    prop->propSetDouble(p, kOfxParamPropMax, 1, DBL_MAX);
+    prop->propSetDouble(p, kOfxParamPropMax, 2, DBL_MAX);
+    prop->propSetDouble(p, kOfxParamPropDisplayMin, 0, 0.0);
+    prop->propSetDouble(p, kOfxParamPropDisplayMin, 1, 0.0);
+    prop->propSetDouble(p, kOfxParamPropDisplayMin, 2, 0.0);
+    prop->propSetDouble(p, kOfxParamPropDisplayMax, 0, 1.0);
+    prop->propSetDouble(p, kOfxParamPropDisplayMax, 1, 1.0);
+    prop->propSetDouble(p, kOfxParamPropDisplayMax, 2, 1.0);
+    prop->propSetInt(p, kOfxParamPropAnimates, 0, 0);
+    prop->propSetInt(p, kOfxParamPropEvaluateOnChange, 0, 1);
+
+    define(kOfxParamTypePushButton, "sampleAutoColor", "Sample Auto Color",
+           "Copy the auto-detected screen backing color from the processed shot or current Live frame into Picked Color and switch Despill Color to Picked.",
+           "despillGroup");
+
+    p = define(kOfxParamTypeChoice, "despillMethod", "Despill Method", "Average neutralizes evenly; Double Limit protects warm/bright tones; Neutral fills toward local grey.", "despillGroup");
+    for (int i = 0; const char* opt : {"Average", "Double Limit", "Neutral"}) prop->propSetString(p, kOfxParamPropChoiceOption, i++, opt);
+    prop->propSetInt(p, kOfxParamPropDefault, 0, 0);
+    prop->propSetInt(p, kOfxParamPropAnimates, 0, 0);
+
+    p = define(kOfxParamTypeDouble, "despill", "Despill Amount", "Strength of screen spill removal (0 = off, 1 = full).", "despillGroup");
+    prop->propSetDouble(p, kOfxParamPropDefault, 0, 0.0); prop->propSetDouble(p, kOfxParamPropMin, 0, 0.0); prop->propSetDouble(p, kOfxParamPropMax, 0, 1.0);
+    prop->propSetDouble(p, kOfxParamPropDisplayMin, 0, 0.0); prop->propSetDouble(p, kOfxParamPropDisplayMax, 0, 1.0);
+
+    // Output group
+    p = define(kOfxParamTypeGroup, "outputGroup", "Output", "Final matte composition, encoding, and original grain preservation (real-time).");
+    prop->propSetInt(p, kOfxParamPropGroupOpen, 0, 1);
+
+    p = define(kOfxParamTypeChoice, "output", "Output", "Premultiplied cutout, alpha matte, Straight FG, Original source, or Source + Matte.", "outputGroup");
+    for (int i = 0; const char* name : {"Premultiplied", "Matte", "Straight FG", "Original", "Source + Matte"}) prop->propSetString(p, kOfxParamPropChoiceOption, i++, name);
+    prop->propSetInt(p, kOfxParamPropDefault, 0, 0);
+    prop->propSetInt(p, kOfxParamPropAnimates, 0, 0);
+
+    p = define(kOfxParamTypeBoolean, "outputLinear", "Linearize Output?", "Output scene-linear RGB. Leave off for display-coded sRGB.", "outputGroup");
+    prop->propSetInt(p, kOfxParamPropDefault, 0, 0);
+    prop->propSetInt(p, kOfxParamPropAnimates, 0, 0);
+
+    p = define(kOfxParamTypeBoolean, "alphaWhitePoint", "Alpha White Point", "Remap the bf16 matte ceiling (255/256) cleanly to full 1.0 opacity.", "outputGroup");
+    prop->propSetInt(p, kOfxParamPropDefault, 0, 1);
+    prop->propSetInt(p, kOfxParamPropAnimates, 0, 0);
+
+    p = define(kOfxParamTypeBoolean, "preserveOriginal", "Preserve Original (Opaque)", "Restore original source texture and grain where matte > 0.95 before despill.", "outputGroup");
+    prop->propSetInt(p, kOfxParamPropDefault, 0, 0);
+    prop->propSetInt(p, kOfxParamPropAnimates, 0, 0);
+
+    // Performance & Memory group
+    p = define(kOfxParamTypeGroup, "perfGroup", "Performance & Memory", "VRAM budget, residency profile, CUDA Graphs, and manual VRAM release.");
+    prop->propSetInt(p, kOfxParamPropGroupOpen, 0, 0);
+
+    p = define(kOfxParamTypeChoice, "performance", "Performance", "Auto adapts to free VRAM. Max Speed pins weights, caches and CUDA graphs. Low Memory streams blocks to minimize VRAM.", "perfGroup");
+    for (int i = 0; const char* opt : {"Auto", "Max Speed", "Low Memory"}) prop->propSetString(p, kOfxParamPropChoiceOption, i++, opt);
+    prop->propSetInt(p, kOfxParamPropDefault, 0, 0);
+    prop->propSetInt(p, kOfxParamPropAnimates, 0, 0);
+
+    p = define(kOfxParamTypeChoice, "vramLimit", "GPU Memory Limit", "Cap VRAM usage to leave headroom for DaVinci Resolve, Fusion, or Nuke.", "perfGroup");
+    for (int i = 0; const char* opt : {"Auto", "50%", "60%", "70%", "80%", "90%"}) prop->propSetString(p, kOfxParamPropChoiceOption, i++, opt);
+    prop->propSetInt(p, kOfxParamPropDefault, 0, 0);
+    prop->propSetInt(p, kOfxParamPropAnimates, 0, 0);
+
+    define(kOfxParamTypePushButton, "parkVram", "Release VRAM", "Park the session and release GPU weights and scratch slabs immediately.", "perfGroup");
+
+    // Frame Range group
+    p = define(kOfxParamTypeGroup, "range", "Frame Range", "Limit Process Shot to part of the input clip.");
+    prop->propSetInt(p, kOfxParamPropGroupOpen, 0, 0);
+    p = define(kOfxParamTypeBoolean, "customRange", "Use Custom Range", "Use the first and last frame below.", "range");
+    prop->propSetInt(p, kOfxParamPropAnimates, 0, 0);
+    for (const auto& [name, label] : {std::pair{"startFrame", "First Frame"}, {"endFrame", "Last Frame"}}) {
+        p = define(kOfxParamTypeInteger, name, label, "Frame number in the host's timeline for this clip.", "range");
+        prop->propSetInt(p, kOfxParamPropAnimates, 0, 0);
+    }
+
+    // Files & Cache group
+    p = define(kOfxParamTypeGroup, "files", "Files & Cache", "Persistent OpenEXR cache folder and model weights path.");
+    prop->propSetInt(p, kOfxParamPropGroupOpen, 0, 0);
+
+    p = define(kOfxParamTypeBoolean, "persistCache", "Save Disk Cache (EXR)", "Save ck2_NNNNNN.exr frames and .corridorkey-render.json so processed shots survive project reopen.", "files");
+    prop->propSetInt(p, kOfxParamPropDefault, 0, 1);
+    prop->propSetInt(p, kOfxParamPropAnimates, 0, 0);
+
+    p = define(kOfxParamTypeString, "cacheFolder", "Cache Folder", "Leave empty to use DaVinci Resolve's CacheClip\\CorridorKeyNative folder automatically. Custom folder is remembered for new nodes.", "files");
+    prop->propSetString(p, kOfxParamPropStringMode, 0, kOfxParamStringIsDirectoryPath);
+    prop->propSetString(p, kOfxParamPropDefault, 0, "");
+    prop->propSetInt(p, kOfxParamPropPersistant, 0, 1);
+    prop->propSetInt(p, kOfxParamPropAnimates, 0, 0);
+
+    define(kOfxParamTypePushButton, "clearCache", "Clear Node Cache", "Release this node's processed frames from RAM and delete only this node's disk cache.", "files");
+
+    p = define(kOfxParamTypeString, "modelFolder", "Models Folder", "Leave empty to use the models folder beside this plugin. Custom folder is remembered globally for new nodes and restarts.", "files");
+    prop->propSetString(p, kOfxParamPropStringMode, 0, kOfxParamStringIsDirectoryPath);
+    prop->propSetString(p, kOfxParamPropDefault, 0, "");
+    prop->propSetInt(p, kOfxParamPropPersistant, 0, 1);
+    prop->propSetInt(p, kOfxParamPropAnimates, 0, 0);
+
+    // Updates & Models group
+    p = define(kOfxParamTypeGroup, "updatesGroup", "Updates & Models", "Check for GitHub Releases updates and download/optimize official AI model weights.");
+    prop->propSetInt(p, kOfxParamPropGroupOpen, 0, 0);
+
+    p = define(kOfxParamTypeString, "updateStatus", "Version & Updates", "Installed CorridorKey Native version and update status.", "updatesGroup");
+    prop->propSetString(p, kOfxParamPropStringMode, 0, kOfxParamStringIsLabel);
+    prop->propSetString(p, kOfxParamPropDefault, 0, "v" CKN_VERSION_STR " (" CKN_COMMIT_SHA ")");
+    prop->propSetInt(p, kOfxParamPropPersistant, 0, 0);
+    prop->propSetInt(p, kOfxParamPropAnimates, 0, 0);
+    prop->propSetInt(p, kOfxParamPropEvaluateOnChange, 0, 0);
+
+    define(kOfxParamTypePushButton, "checkUpdate", "Check for Updates", "Query GitHub Releases for a newer CorridorKeyCore build.", "updatesGroup");
+    define(kOfxParamTypePushButton, "installUpdate", "Install Update", "Download and activate the latest CorridorKeyCore (~1.5 MB). Takes effect after restarting Resolve.", "updatesGroup");
+    define(kOfxParamTypePushButton, "downloadModels", "Download & Optimize Models", "Open CorridorKeyUpdater to download official weights and optimize them to BF16 locally (~2.4 GB).", "updatesGroup");
+
+    // Hidden internal parameters
+    p = define(kOfxParamTypeInteger, "refresh", "Cache generation", "Refreshes the host when cached frames change.");
+    prop->propSetInt(p, kOfxParamPropSecret, 0, 1);
+    prop->propSetInt(p, kOfxParamPropAnimates, 0, 0);
+    prop->propSetInt(p, kOfxParamPropPersistant, 0, 0);
+    prop->propSetInt(p, kOfxParamPropEvaluateOnChange, 0, 1);
+    prop->propSetString(p, kOfxParamPropCacheInvalidation, 0, kOfxParamInvalidateAll);
+
+    p = define(kOfxParamTypeString, "nodeId", "Node Cache ID", "Persistent per-node identifier for isolated disk cache storage.");
+    prop->propSetInt(p, kOfxParamPropSecret, 0, 1);
+    prop->propSetInt(p, kOfxParamPropAnimates, 0, 0);
+    prop->propSetInt(p, kOfxParamPropPersistant, 0, 1);
+    prop->propSetInt(p, kOfxParamPropEvaluateOnChange, 0, 0);
+    prop->propSetString(p, kOfxParamPropDefault, 0, "");
+
+    OfxPropertySetHandle page = nullptr; check(param->paramDefine(set, kOfxParamTypePage, "Controls", &page), "Controls page");
+    int i = 0;
+    for (const char* name : {"mode", "process", "cancelProcess", "status", "inputLinear", "internalResolution",
+                             "timeGroup", "despillGroup", "outputGroup", "perfGroup", "range", "files", "updatesGroup"})
+        prop->propSetString(page, kOfxParamPropPageChild, i++, name);
+    return kOfxStatOK;
+}
+
+using Bounds = std::array<int, 4>;
+
+struct InputFrame {
+    ckn::Frame image;
+    std::vector<float> hint;
+    Bounds bounds;
+};
+
+InputFrame readFrame(const Instance& inst, double time, bool premult, bool useHint,
+                     bool cuda = false, ckn::GpuContext* gpu = nullptr) {
+    Image image(inst.source, time, cuda);
+    InputFrame result;
+    result.image = image.read(premult, gpu);
+    std::copy_n(image.bounds, 4, result.bounds.begin());
+    if (useHint) {
+        Image hint(inst.hint, time, cuda);
+        if (!std::equal(hint.bounds, hint.bounds + 4, result.bounds.begin()))
+            throw std::runtime_error("Alpha Hint and Source must have the same bounds");
+        result.hint = hint.readHint(gpu);
+    }
+    return result;
+}
+
+ckn::ShotSettings shotSettings(const Instance& inst, double time, const ckn::Settings& settings) {
+    ckn::ShotSettings s;
+    s.models = inst.weightsFolder(time);
+    s.linear = settings.inputLinear;
+    s.hintConnected = inst.hasHint();
+    s.hintStrength = settings.hintStrength;
+    s.timeAwareness = inst.integer(inst.timeAwareness, time) != 0;
+    s.temporalRadius = s.timeAwareness ? std::clamp(inst.integer(inst.temporal, time), 0, 8) : 0;
+    s.singleFrameHint = s.timeAwareness && inst.integer(inst.hintMode, time) == 1;
+    s.useReferenceFrame = s.timeAwareness && inst.integer(inst.useReferenceFrame, time) != 0;
+    if (s.useReferenceFrame) {
+        s.referenceFrame = int64_t(inst.integer(inst.referenceFrame, time));
+    } else if (s.singleFrameHint) {
+        if (const auto r = inst.sourceRange()) {
+            int64_t first = int64_t(std::ceil((*r)[0]));
+            if (inst.integer(inst.customRange, time)) first = std::max(first, int64_t(inst.integer(inst.startFrame, time)));
+            s.referenceFrame = first;
+        }
+    }
+    s.internalHintStrength = s.timeAwareness ? settings.internalHintStrength : 0.f;
+    s.internalResolution = settings.internalResolution;
+    return s;
+}
+
+std::pair<int64_t, int64_t> frameRange(const Instance& inst, double time) {
+    const auto range = inst.sourceRange();
+    if (!range || (*range)[0] < INT32_MIN || (*range)[1] > INT32_MAX)
+        throw std::runtime_error("Host did not provide the source frame range");
+    int64_t first = int64_t(std::ceil((*range)[0])), last = int64_t(std::floor((*range)[1]));
+    if (timeline) {
+        double begin = 0, end = 0;
+        if (timeline->getTimeBounds(inst.effect, &begin, &end) == kOfxStatOK &&
+            std::isfinite(begin) && std::isfinite(end) && begin >= INT32_MIN && end <= INT32_MAX &&
+            begin <= end && begin <= double(last) && end >= double(first)) {
+            first = std::max(first, int64_t(std::ceil(begin)));
+            last = std::min(last, int64_t(std::floor(end)));
+        }
+    }
+    if (inst.integer(inst.customRange, time)) {
+        first = std::max(first, int64_t(inst.integer(inst.startFrame, time)));
+        last = std::min(last, int64_t(inst.integer(inst.endFrame, time)));
+    }
+    if (last < first) throw std::runtime_error("Selected range has no source frames");
+    return {first, last};
+}
+
+struct ShotCancelled {};
+
+struct Progress {
+    const Instance& inst;
+    OfxImageEffectHandle effect;
+    std::chrono::steady_clock::time_point started;
+    bool active;
+    bool cancelled = false;
+    std::chrono::steady_clock::time_point lastUpdate{};
+    std::chrono::steady_clock::time_point lastStatus{};
+    std::string lastStatusText;
+    Progress(const Instance& owner, std::chrono::steady_clock::time_point startTime)
+        : inst(owner), effect(owner.effect), started(startTime),
+          active(progress && progress->progressStart(owner.effect, "CorridorKey Native — processing shot", "processShot") == kOfxStatOK) {}
+    ~Progress() { if (active) progress->progressEnd(effect); }
+    void report(size_t done, size_t total, bool force = false) {
+        if (cancelled || inst.cancelRequested.load(std::memory_order_relaxed)) return;
+        const auto now = std::chrono::steady_clock::now();
+        if (!force && now - lastStatus < std::chrono::milliseconds(350)) return;
+        lastStatus = now;
+        const size_t denom = std::max<size_t>(1, total);
+        const int pct = int(std::min<size_t>(100, (done * 100) / denom));
+        const int sec = int(std::lround(std::chrono::duration<double>(now - started).count()));
+        std::string text = "Processing " + std::to_string(done) + " / " + std::to_string(total)
+            + " (" + std::to_string(pct) + "%) · " + std::to_string(sec) + " s";
+        if (text != lastStatusText) {
+            lastStatusText = std::move(text);
+            inst.setStatus(lastStatusText, false);
+        }
+    }
+    bool aborted(size_t done, size_t total) {
+        if (inst.cancelRequested.load(std::memory_order_relaxed)) {
+            cancelled = true;
+            return true;
+        }
+        report(done, total, false);
+        const auto now = std::chrono::steady_clock::now();
+        if (now - lastUpdate < std::chrono::milliseconds(150)) return cancelled;
+        lastUpdate = now;
+        const double ratio = double(done) / double(std::max<size_t>(1, total));
+        cancelled = cancelled || fx->abort(effect) || (active && progress->progressUpdate(effect, ratio) == kOfxStatReplyNo);
+        return cancelled;
+    }
+};
+
+struct LoadedFrame {
+    int64_t time = 0;
+    ckn::Frame image;
+    std::vector<float> hint;
+    ckn::SourceStamp stamp{};
+};
+
+void processShot(Instance& inst, double time, bool cudaEnabled) {
+    if (inst.processing.exchange(true)) return;
+    struct Guard {
+        Instance& inst;
+        ~Guard() {
+            {
+                std::lock_guard lock(inst.mutex);
+                inst.processing.store(false);
+                inst.cancelRequested.store(false);
+            }
+            inst.processCv.notify_all();
+            inst.setActionButtons(false);
+        }
+    } guard{inst};
+    inst.setActionButtons(true);
+    std::shared_ptr<ckn::ShotCache> cache;
+    size_t frameCount = 0;
+    bool wasCancelled = false;
+    try {
+        const auto settings = inst.settings(time);
+        const auto key = shotSettings(inst, time, settings);
+        const auto keyer = inst.keyer(key.models);
+        keyer->checkWeights();
+        const auto [first, last] = frameRange(inst, time);
+        const auto sourceLimits = *inst.sourceRange();
+        const auto sourceFirst = int64_t(std::ceil(sourceLimits[0]));
+        const auto sourceLast = int64_t(std::floor(sourceLimits[1]));
+        frameCount = size_t(last - first + 1);
+        const bool premult = premultiplied(inst.source);
+        const auto nodeDir = inst.nodeCacheDir(time, true);
+
+        // Reuse existing valid cache for incremental re-renders when settings match.
+        cache = inst.loadOrGetShot(time, key);
+        if (!cache || cache->settings() != key || cache->persistentDirectory() != nodeDir) {
+            if (!nodeDir.empty()) ckn::clearPersistentNodeCache(nodeDir);
+            cache = std::make_shared<ckn::ShotCache>(key, 0, nodeDir);
+        }
+
+        const auto started = std::chrono::steady_clock::now();
+        std::optional<Bounds> shotBounds;
+        bool autoScreenRecorded = cache->autoScreenColor().has_value();
+
+        auto loadHostFrame = [&](int64_t frame, bool needHint, bool computeStamp) -> LoadedFrame {
+            std::shared_ptr<ckn::GpuContext> ioGpu = cudaEnabled ? inst.ensureLookGpu() : nullptr;
+            InputFrame src;
+            if (cudaEnabled) {
+                std::lock_guard glock(inst.gpuLookMutex);
+                src = readFrame(inst, double(frame), premult, needHint, true, ioGpu.get());
+            } else {
+                src = readFrame(inst, double(frame), premult, needHint);
+            }
+            if (!shotBounds) {
+                cache->checkFit(frameCount, src.image.width, src.image.height);
+                shotBounds = src.bounds;
+            } else if (*shotBounds != src.bounds) {
+                throw std::runtime_error("Source bounds changed inside the shot");
+            }
+            ckn::SourceStamp st{};
+            if (computeStamp) st = ckn::sourceStamp(src.image, src.hint);
+            return {frame, std::move(src.image), std::move(src.hint), st};
+        };
+
+        auto recordAutoScreen = [&](const ckn::Prediction& pred, const ckn::Frame& srcFrame) {
+            if (autoScreenRecorded) return;
+            cache->setAutoScreenColor(ckn::detectScreenColor(pred, srcFrame, settings.inputLinear));
+            autoScreenRecorded = true;
+        };
+
+        const bool usePropagation = key.timeAwareness && (key.singleFrameHint || key.internalHintStrength > 0.f) && frameCount > 1;
+        {
+            Progress ui(inst, started);
+            size_t completed = 0;
+            const int64_t anchor = key.useReferenceFrame ? std::clamp(key.referenceFrame, first, last) : first;
+            const size_t totalWork = (usePropagation && anchor > first && anchor < last) ? (frameCount + 1) : frameCount;
+            ui.report(0, totalWork, true);
+            auto abort = [&] {
+                const bool stop = ui.aborted(completed, totalWork);
+                if (stop) wasCancelled = true;
+                return stop;
+            };
+
+            if (!usePropagation) {
+                // Sliding host window batch pass (independent or symmetric temporal window, skipping already-cached batches).
+                const int64_t batchSize = std::max(1, key.temporalRadius);
+                const int64_t context = (key.temporalRadius + 1) / 2;
+                std::deque<LoadedFrame> window;
+                for (int64_t start = first; start <= last; start += batchSize) {
+                    if (abort()) throw ShotCancelled{};
+                    const auto end = std::min(last, start + batchSize - 1);
+                    const auto begin = std::max(sourceFirst, start - context);
+                    const auto stop = std::min(sourceLast, end + context);
+                    while (!window.empty() && window.front().time < begin) window.pop_front();
+                    int64_t nextLoad = window.empty() ? begin : window.back().time + 1;
+                    for (int64_t frame = nextLoad; frame <= stop; ++frame) {
+                        if (abort()) throw ShotCancelled{};
+                        window.push_back(loadHostFrame(frame, key.hintConnected, frame >= first && frame <= last));
+                    }
+
+                    bool allCached = true;
+                    for (const auto& item : window) {
+                        if (item.time >= start && item.time <= end && !cache->hasFrame(item.time, key, item.stamp)) {
+                            allCached = false;
+                            break;
+                        }
+                    }
+                    if (allCached) {
+                        completed += size_t(end - start + 1);
+                        ui.report(completed, totalWork);
+                        continue;
+                    }
+
+                    std::vector<ckn::Frame> frames;
+                    std::vector<std::vector<float>> hints;
+                    std::vector<ckn::SourceStamp> stamps;
+                    frames.reserve(window.size());
+                    if (key.hintConnected) hints.reserve(window.size());
+                    stamps.reserve(size_t(end - start + 1));
+                    for (auto& item : window) {
+                        if (item.time >= start && item.time <= end) stamps.push_back(item.stamp);
+                        frames.push_back(std::move(item.image));
+                        if (key.hintConnected) hints.push_back(std::move(item.hint));
+                    }
+                    auto results = keyer->predictWindow(frames, size_t(start - begin), size_t(end - start + 1), hints, settings, abort);
+                    if (!autoScreenRecorded && !results.empty()) recordAutoScreen(results.front(), frames[size_t(start - begin)]);
+                    const int64_t nextBegin = std::max(sourceFirst, (start + batchSize) - context);
+                    for (size_t i = 0; i < window.size(); ++i) {
+                        if (window[i].time >= nextBegin) {
+                            window[i].image = std::move(frames[i]);
+                            if (key.hintConnected) window[i].hint = std::move(hints[i]);
+                        }
+                    }
+                    for (size_t i = 0; i < results.size(); ++i) cache->addOrReplace(start + int64_t(i), stamps[i], std::move(results[i]));
+                    completed += results.size();
+                    ui.report(completed, totalWork);
+                }
+            } else {
+                // Bidirectional temporal propagation pass from Reference Frame (anchor -> first backward, then anchor -> last forward).
+                // Each segment threads carried model mattes into subsequent windows at internalHintStrength,
+                // skipping empty mattes (< 0.05 max) so late-entering subjects are never suppressed.
+                std::vector<float> anchorUserHint;
+                if (key.hintConnected && key.singleFrameHint) {
+                    if (abort()) throw ShotCancelled{};
+                    auto fAnchor = loadHostFrame(anchor, true, false);
+                    anchorUserHint = std::move(fAnchor.hint);
+                }
+
+                auto runSegment = [&](int64_t segStart, int64_t segEnd, int64_t dir) {
+                    const int64_t rad = key.temporalRadius;
+                    std::map<int64_t, LoadedFrame> loadedPool;
+                    std::map<int64_t, std::vector<float>> carriedAlphas;
+
+                    for (int64_t cur = segStart; dir > 0 ? cur <= segEnd : cur >= segEnd; cur += dir) {
+                        if (abort()) throw ShotCancelled{};
+                        std::vector<int64_t> winTimes;
+                        for (int64_t off = -rad; off <= rad; ++off) {
+                            const int64_t t = std::clamp(cur + off * dir, sourceFirst, sourceLast);
+                            if (winTimes.empty() || winTimes.back() != t) winTimes.push_back(t);
+                        }
+                        const auto centerIt = std::find(winTimes.begin(), winTimes.end(), cur);
+                        const size_t centerIdx = size_t(centerIt - winTimes.begin());
+
+                        // Evict frames outside the current directional window from host RAM pool.
+                        for (auto it = loadedPool.begin(); it != loadedPool.end();) {
+                            if (std::find(winTimes.begin(), winTimes.end(), it->first) == winTimes.end()) it = loadedPool.erase(it);
+                            else ++it;
+                        }
+                        for (int64_t t : winTimes) {
+                            if (!loadedPool.contains(t)) {
+                                if (abort()) throw ShotCancelled{};
+                                const bool readUserHint = key.hintConnected && (!key.singleFrameHint || t == anchor);
+                                loadedPool.emplace(t, loadHostFrame(t, readUserHint, t >= first && t <= last));
+                            }
+                        }
+
+                        const auto& centerLoaded = loadedPool.at(cur);
+                        // Reuse already-cached frame if valid (and extract its alpha for carry chain).
+                        if (auto existing = cache->find(cur, key, centerLoaded.stamp)) {
+                            if (key.internalHintStrength > 0.f) {
+                                float maxA = 0.f;
+                                auto alpha = ckn::extractAlphaHint(*existing, &maxA);
+                                if (maxA >= kEmptyCarryMax) carriedAlphas[cur] = std::move(alpha);
+                                else carriedAlphas.erase(cur);
+                            }
+                            ++completed;
+                            ui.report(completed, totalWork);
+                            continue;
+                        }
+
+                        std::vector<ckn::Frame> frames;
+                        std::vector<std::vector<float>> hints(winTimes.size());
+                        std::vector<float> strengths(winTimes.size(), 0.f);
+                        frames.reserve(winTimes.size());
+                        bool anyHint = false;
+
+                        for (size_t wi = 0; wi < winTimes.size(); ++wi) {
+                            const int64_t t = winTimes[wi];
+                            const auto& lf = loadedPool.at(t);
+                            frames.push_back(lf.image);
+                            if (key.hintConnected && key.singleFrameHint && t == anchor && !anchorUserHint.empty()) {
+                                hints[wi] = anchorUserHint;
+                                strengths[wi] = key.hintStrength;
+                                anyHint = true;
+                            } else if (key.hintConnected && !key.singleFrameHint && !lf.hint.empty()) {
+                                hints[wi] = lf.hint;
+                                strengths[wi] = key.hintStrength;
+                                anyHint = true;
+                            } else if (key.internalHintStrength > 0.f) {
+                                // Feed previous frame's carried matte (direct frame or immediately preceding solved step).
+                                auto cit = carriedAlphas.find(t);
+                                if (cit == carriedAlphas.end() && t == cur) cit = carriedAlphas.find(cur - dir);
+                                if (cit != carriedAlphas.end()) {
+                                    hints[wi] = cit->second;
+                                    strengths[wi] = key.internalHintStrength;
+                                    anyHint = true;
+                                }
+                            }
+                        }
+
+                        if (!anyHint) hints.clear();
+                        auto results = keyer->predictWindow(frames, centerIdx, 1, hints, settings, abort,
+                                                            anyHint ? std::span<const float>(strengths) : std::span<const float>{});
+                        if (!autoScreenRecorded) recordAutoScreen(results.front(), centerLoaded.image);
+                        if (key.internalHintStrength > 0.f) {
+                            float maxA = 0.f;
+                            auto alpha = ckn::extractAlphaHint(results.front(), &maxA);
+                            if (maxA >= kEmptyCarryMax) carriedAlphas[cur] = std::move(alpha);
+                            else carriedAlphas.erase(cur);
+                            // Keep carry cache bounded to active window radius.
+                            for (auto it = carriedAlphas.begin(); it != carriedAlphas.end();) {
+                                if (std::abs(it->first - cur) > rad + 2) it = carriedAlphas.erase(it);
+                                else ++it;
+                            }
+                        }
+                        cache->addOrReplace(cur, centerLoaded.stamp, std::move(results.front()));
+                        ++completed;
+                        ui.report(completed, totalWork);
+                    }
+                };
+
+                if (anchor > first) runSegment(anchor, first, -1);
+                runSegment(anchor, last, +1);
+            }
+        }
+
+        cache->saveManifest();
+        inst.replaceShot(cache);
+        if (message) message->clearPersistentMessage(inst.effect);
+        const auto seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
+        const auto st = keyer->statistics();
+        std::string statusText = std::to_string(cache->frames()) + " frames · "
+            + std::to_string(int(std::lround(seconds))) + " s · " + st.residencyMode;
+        if (cache->diskBytes() > 0) statusText += " · " + ckn::formatByteSize(cache->diskBytes());
+        inst.setStatus(statusText, false);
+    } catch (const ShotCancelled&) {
+        if (cache && cache->frames() > 0) {
+            try { cache->saveManifest(); } catch (...) {}
+            inst.replaceShot(cache);
+            inst.setStatus("Cancelled · kept " + std::to_string(cache->frames()) + " / " + std::to_string(frameCount) + " frames", false);
+        } else {
+            inst.setStatus("Cancelled", false);
+        }
+    } catch (const std::exception& error) {
+        if (wasCancelled || inst.cancelRequested.load(std::memory_order_relaxed)) {
+            if (cache && cache->frames() > 0) {
+                try { cache->saveManifest(); } catch (...) {}
+                inst.replaceShot(cache);
+                inst.setStatus("Cancelled · kept " + std::to_string(cache->frames()) + " / " + std::to_string(frameCount) + " frames", false);
+            } else {
+                inst.setStatus("Cancelled", false);
+            }
+        } else {
+            inst.setStatus(error.what(), false);
+        }
+    }
+}
+
+bool outputIsPremultiplied(ckn::Output output, bool sourcePremult) {
+    if (output == ckn::Output::Original) return sourcePremult;
+    return output == ckn::Output::Cutout || output == ckn::Output::Matte;
+}
+
+OfxStatus render(OfxImageEffectHandle effect, OfxPropertySetHandle input) {
+    auto& inst = instance(effect);
+    double time = 0;
+    check(prop->propGetDouble(input, kOfxPropTime, 0, &time), "Render time");
+    if (!std::isfinite(time)) throw std::runtime_error("Invalid render time");
+    int cudaFlag = 0;
+    prop->propGetInt(input, kOfxImageEffectPropCudaEnabled, 0, &cudaFlag);
+    const bool cudaEnabled = cudaFlag != 0;
+
+    const bool thumbnail = inst.isThumbnailClip();
+    if (!thumbnail && inst.armedProcess.exchange(false)) {
+        processShot(inst, time, cudaEnabled);
+    } else if (!thumbnail && inst.processing.load()) {
+        // Avoid caching stale passthrough frames on concurrent prefetch threads while Process Shot runs.
+        std::unique_lock lock(inst.mutex);
+        while (inst.processing.load() && !fx->abort(effect)) {
+            inst.processCv.wait_for(lock, std::chrono::milliseconds(50));
+        }
+        if (fx->abort(effect)) return kOfxStatOK;
+    }
+    const auto settings = inst.settings(time);
+    const bool premult = premultiplied(inst.source);
+    const bool original = settings.output == ckn::Output::Original;
+    const bool live = !thumbnail && !original && inst.integer(inst.mode, time) == 1 && !inst.processing.load();
+    const auto key = shotSettings(inst, time, settings);
+    const auto cache = !original && !live ? inst.loadOrGetShot(time, key) : nullptr;
+    const bool isAnchorTime = std::trunc(time) == time && int64_t(time) == key.referenceFrame;
+    const bool usesHint = live ? key.hintConnected
+                               : (cache && key.hintConnected && (!key.singleFrameHint || isAnchorTime));
+
+    // Fast GPU Zero-Copy path for DaVinci Resolve CUDA Render (cached playback, live Look/Despill tweaks, passthrough).
+    if (cudaEnabled && !live) {
+        auto gpu = inst.ensureLookGpu();
+        Image srcImg(inst.source, time, true);
+        if (gpu->isDevicePointerOnDevice(srcImg.devPtr)) {
+            if (fx->abort(effect)) return kOfxStatOK;
+            Image outImg(inst.output, time, true);
+            if (outImg.channels != 4) throw std::runtime_error("Host must supply an RGBA output");
+            int window[4]{}; check(prop->propGetIntN(input, kOfxImageEffectPropRenderWindow, 4, window), "Render window");
+
+            const bool canLookup = cache && !original && time >= INT32_MIN && time <= INT32_MAX && std::trunc(time) == time;
+            bool keyedGpu = false;
+            if (canLookup) {
+                std::lock_guard glock(inst.gpuLookMutex);
+                const int w = srcImg.width(), h = srcImg.height();
+                auto unpacked = gpu->empty({size_t(h), size_t(w), 4}, ckn::ScalarType::Float32);
+                ckn::gpuUnpackOfxSource(*gpu, srcImg.devPtr, srcImg.byteSize, srcImg.rowBytes, w, h, srcImg.channels, premult, unpacked);
+                const uint64_t geom = (uint64_t(w) << 32) | uint32_t(h);
+                const uint64_t imgHash = ckn::gpuFastHash64(*gpu, unpacked.address, unpacked.bytes(), 14695981039346656037ull ^ geom);
+                unpacked = {};
+                uint64_t hintHash = 0;
+                if (usesHint) {
+                    Image hintImg(inst.hint, time, true);
+                    if (!std::equal(hintImg.bounds, hintImg.bounds + 4, srcImg.bounds))
+                        throw std::runtime_error("Alpha Hint and Source must have the same bounds");
+                    auto hintBuf = gpu->empty({size_t(h), size_t(w)}, ckn::ScalarType::Float32);
+                    ckn::gpuUnpackOfxHint(*gpu, hintImg.devPtr, hintImg.byteSize, hintImg.rowBytes, w, h, hintImg.channels, hintBuf);
+                    hintHash = ckn::gpuFastHash64(*gpu, hintBuf.address, hintBuf.bytes(), size_t(w) * size_t(h));
+                }
+                const ckn::SourceStamp stamp{imgHash, hintHash};
+                const int64_t fTime = int64_t(time);
+                if (cache->hasFrame(fTime, key, stamp)) {
+                    const bool gpuCacheHit = inst.lastGpuPredHalf4.storage
+                        && inst.lastGpuCtx.lock() == gpu
+                        && inst.lastGpuShot.lock() == cache
+                        && inst.lastGpuTime == fTime
+                        && inst.lastGpuStamp == stamp
+                        && inst.lastGpuW == w && inst.lastGpuH == h;
+                    std::optional<ckn::Prediction> loadedPred;
+                    if (!gpuCacheHit) {
+                        loadedPred = cache->find(fTime, key, stamp);
+                        if (loadedPred && loadedPred->width == w && loadedPred->height == h) {
+                            inst.lastGpuPredHalf4 = gpu->uploadBytes(
+                                std::as_bytes(std::span<const uint16_t>(loadedPred->rgba)),
+                                {size_t(h), size_t(w), 4}, ckn::ScalarType::Float16);
+                            inst.lastGpuCtx = gpu;
+                            inst.lastGpuShot = cache;
+                            inst.lastGpuTime = fTime;
+                            inst.lastGpuStamp = stamp;
+                            inst.lastGpuW = w;
+                            inst.lastGpuH = h;
+                        }
+                    }
+                    if (inst.lastGpuPredHalf4.storage && inst.lastGpuTime == fTime && inst.lastGpuStamp == stamp) {
+                        auto autoCol = cache->autoScreenColor();
+                        if (!autoCol && settings.screenColorMode == ckn::ScreenColorMode::Auto && settings.despill > 0.f) {
+                            if (!loadedPred) loadedPred = cache->find(fTime, key, stamp);
+                            if (loadedPred) {
+                                auto srcCpu = srcImg.read(premult, gpu.get());
+                                autoCol = ckn::detectScreenColor(*loadedPred, srcCpu, settings.inputLinear);
+                                cache->setAutoScreenColor(*autoCol);
+                            }
+                        }
+                        ckn::gpuApplyLookToOfx(*gpu, srcImg.devPtr, srcImg.byteSize, srcImg.rowBytes, srcImg.channels, premult,
+                                               srcImg.bounds, inst.lastGpuPredHalf4,
+                                               outImg.devPtr, outImg.byteSize, outImg.rowBytes, outImg.bounds, window,
+                                               settings, autoCol ? &*autoCol : nullptr);
+                        gpu->synchronize();
+                        keyedGpu = true;
+                    }
+                }
+            }
+            if (!keyedGpu) {
+                std::lock_guard glock(inst.gpuLookMutex);
+                ckn::gpuPassthroughToOfx(*gpu, srcImg.devPtr, srcImg.byteSize, srcImg.rowBytes, srcImg.channels, premult,
+                                         srcImg.bounds, outImg.devPtr, outImg.byteSize, outImg.rowBytes, outImg.bounds,
+                                         window, outputIsPremultiplied(settings.output, premult));
+                gpu->synchronize();
+            }
+            if (message) message->clearPersistentMessage(effect);
+            return kOfxStatOK;
+        }
+    }
+
+    std::shared_ptr<ckn::GpuContext> ioGpu = cudaEnabled ? inst.ensureLookGpu() : nullptr;
+    auto readMaybeCuda = [&](double t, bool useH) {
+        if (!cudaEnabled) return readFrame(inst, t, premult, useH);
+        std::lock_guard glock(inst.gpuLookMutex);
+        return readFrame(inst, t, premult, useH, true, ioGpu.get());
+    };
+    auto source = readMaybeCuda(time, usesHint);
+    const auto sourceBounds = source.bounds;
+    ckn::Frame result;
+    bool keyed = false;
+    if (live) {
+        auto engine = inst.keyer(key.models);
+        engine->checkWeights();
+        std::vector<ckn::Frame> frames;
+        std::vector<std::vector<float>> hints;
+        for (int offset = -key.temporalRadius; offset <= key.temporalRadius; ++offset) {
+            if (fx->abort(effect)) return kOfxStatOK;
+            auto frame = offset ? readMaybeCuda(inst.frameTime(time + offset), key.hintConnected) : std::move(source);
+            if (frame.bounds != sourceBounds) throw std::runtime_error("Source bounds change inside the temporal window");
+            frames.push_back(std::move(frame.image));
+            if (key.hintConnected) hints.push_back(std::move(frame.hint));
+        }
+        result = engine->process(frames, size_t(key.temporalRadius), hints, settings, [&] { return fx->abort(effect) != 0; });
+        keyed = true;
+    } else if (cache && time >= INT32_MIN && time <= INT32_MAX && std::trunc(time) == time) {
+        if (const auto prediction = cache->find(int64_t(time), key, ckn::sourceStamp(source.image, source.hint))) {
+            const auto autoCol = cache->autoScreenColor();
+            result = ckn::applyLook(*prediction, source.image, settings, autoCol ? &*autoCol : nullptr);
+            keyed = true;
+        }
+    }
+    if (!keyed) {
+        result = std::move(source.image);
+        if (outputIsPremultiplied(settings.output, premult)) {
+            for (size_t i = 0; i < result.rgba.size(); i += 4)
+                for (size_t c = 0; c < 3; ++c) result.rgba[i + c] *= result.rgba[i + 3];
+        }
+    }
+    if (fx->abort(effect)) return kOfxStatOK;
+    Image output(inst.output, time, cudaEnabled);
+    if (output.channels != 4) throw std::runtime_error("Host must supply an RGBA output");
+    int window[4]{}; check(prop->propGetIntN(input, kOfxImageEffectPropRenderWindow, 4, window), "Render window");
+    if (cudaEnabled) {
+        if (!ioGpu) ioGpu = inst.ensureLookGpu();
+        std::lock_guard glock(inst.gpuLookMutex);
+        ckn::gpuWriteFrameToOfx(*ioGpu, result, sourceBounds.data(), output.devPtr, output.byteSize, output.rowBytes, output.bounds, window);
+        ioGpu->synchronize();
+        if (message) message->clearPersistentMessage(effect);
+        return kOfxStatOK;
+    }
+    int left = std::max(output.bounds[0], window[0]), right = std::min(output.bounds[2], window[2]);
+    int bottom = std::max(output.bounds[1], window[1]), top = std::min(output.bounds[3], window[3]);
+    if (left < right && bottom < top && left >= sourceBounds[0] && right <= sourceBounds[2] &&
+        bottom >= sourceBounds[1] && top <= sourceBounds[3]) {
+        for (int y = bottom; y < top; ++y) {
+            const size_t index = (size_t(sourceBounds[3] - 1 - y) * result.width + (left - sourceBounds[0])) * 4;
+            std::memcpy(output.pixel(left, y), result.rgba.data() + index, size_t(right - left) * 4 * sizeof(float));
+        }
+        if (message) message->clearPersistentMessage(effect);
+        return kOfxStatOK;
+    }
+    for (int y = bottom; y < top; ++y) for (int x = left; x < right; ++x) {
+        float* pixel = output.pixel(x, y);
+        if (x < sourceBounds[0] || x >= sourceBounds[2] || y < sourceBounds[1] || y >= sourceBounds[3]) std::fill_n(pixel, 4, 0.f);
+        else {
+            size_t index = (size_t(sourceBounds[3] - 1 - y) * result.width + (x - sourceBounds[0])) * 4;
+            std::copy_n(result.rgba.data() + index, 4, pixel);
+        }
+    }
+    if (message) message->clearPersistentMessage(effect);
+    return kOfxStatOK;
+}
+
+OfxStatus dispatch(const char* action, OfxImageEffectHandle effect, OfxPropertySetHandle input, OfxPropertySetHandle output) {
+    if (!std::strcmp(action, kOfxActionLoad)) return loadSuites() ? kOfxStatOK : kOfxStatErrMissingHostFeature;
+    if (!prop || !fx || !param) return kOfxStatErrMissingHostFeature;
+    if (!std::strcmp(action, kOfxActionDescribe)) return describe(effect);
+    if (!std::strcmp(action, kOfxImageEffectActionDescribeInContext)) return describeContext(effect);
+    if (!std::strcmp(action, kOfxActionCreateInstance)) {
+        auto value = std::make_unique<Instance>(effect);
+        value->setActionButtons(false);
+        OfxPropertySetHandle properties = nullptr; check(fx->getPropertySet(effect, &properties), "Instance properties");
+        check(prop->propSetPointer(properties, kOfxPropInstanceData, 0, value.get()), "Save instance");
+        value.release(); return kOfxStatOK;
+    }
+    if (!std::strcmp(action, kOfxActionDestroyInstance)) {
+        auto& value = instance(effect);
+        value.armedProcess.store(false);
+        value.cancelRequested.store(true);
+        value.processCv.notify_all();
+        value.releaseGpuLookResources();
+        OfxPropertySetHandle properties = nullptr; check(fx->getPropertySet(effect, &properties), "Instance properties");
+        prop->propSetPointer(properties, kOfxPropInstanceData, 0, nullptr); delete &value; return kOfxStatOK;
+    }
+    if (!std::strcmp(action, kOfxImageEffectActionRender)) return render(effect, input);
+    if (!std::strcmp(action, kOfxImageEffectActionIsIdentity)) {
+        auto& inst = instance(effect);
+        if (inst.armedProcess.load() || inst.processing.load()) return kOfxStatReplyDefault;
+        double time = 0; check(prop->propGetDouble(input, kOfxPropTime, 0, &time), "Identity time");
+        if (inst.integer(inst.outputMode, time) != 3) return kOfxStatReplyDefault;
+        prop->propSetString(output, kOfxPropName, 0, "Source"); prop->propSetDouble(output, kOfxPropTime, 0, time); return kOfxStatOK;
+    }
+    if (!std::strcmp(action, kOfxImageEffectActionGetFramesNeeded)) {
+        auto& inst = instance(effect); double time = 0; check(prop->propGetDouble(input, kOfxPropTime, 0, &time), "Frame request time");
+        const bool live = inst.integer(inst.mode, time) == 1 && inst.integer(inst.outputMode, time) != 3;
+        const bool ta = inst.integer(inst.timeAwareness, time) != 0;
+        int radius = (live && ta) ? std::clamp(inst.integer(inst.temporal, time), 0, 8) : 0;
+        double range[2]{inst.frameTime(time - radius), inst.frameTime(time + radius)};
+        prop->propSetDoubleN(output, "OfxImageClipPropFrameRange_Source", 2, range);
+        if (inst.hasHint()) prop->propSetDoubleN(output, "OfxImageClipPropFrameRange_AlphaHint", 2, range);
+        return kOfxStatOK;
+    }
+    if (!std::strcmp(action, kOfxImageEffectActionGetRegionOfDefinition)) {
+        double time = 0; check(prop->propGetDouble(input, kOfxPropTime, 0, &time), "Region time");
+        OfxRectD region{}; check(fx->clipGetRegionOfDefinition(instance(effect).source, time, &region), "Source region");
+        double rectangle[4]{region.x1, region.y1, region.x2, region.y2};
+        prop->propSetDoubleN(output, kOfxImageEffectPropRegionOfDefinition, 4, rectangle); return kOfxStatOK;
+    }
+    if (!std::strcmp(action, kOfxImageEffectActionGetRegionsOfInterest)) {
+        double time = 0; check(prop->propGetDouble(input, kOfxPropTime, 0, &time), "ROI time");
+        auto& inst = instance(effect); OfxRectD region{}; check(fx->clipGetRegionOfDefinition(inst.source, time, &region), "Source ROI");
+        double rectangle[4]{region.x1, region.y1, region.x2, region.y2};
+        prop->propSetDoubleN(output, "OfxImageClipPropRoI_Source", 4, rectangle);
+        if (inst.hasHint()) prop->propSetDoubleN(output, "OfxImageClipPropRoI_AlphaHint", 4, rectangle);
+        return kOfxStatOK;
+    }
+    if (!std::strcmp(action, kOfxImageEffectActionGetClipPreferences)) {
+        auto& inst = instance(effect); double time = 0;
+        if (input) prop->propGetDouble(input, kOfxPropTime, 0, &time);
+        const auto mode = static_cast<ckn::Output>(std::clamp(inst.integer(inst.outputMode, time), 0, 4));
+        prop->propSetString(output, "OfxImageClipPropComponents_Output", 0, kOfxImageComponentRGBA);
+        prop->propSetString(output, "OfxImageClipPropDepth_Output", 0, kOfxBitDepthFloat);
+        prop->propSetString(output, kOfxImageEffectPropPreMultiplication, 0,
+            outputIsPremultiplied(mode, premultiplied(inst.source)) ? kOfxImagePreMultiplied : kOfxImageUnPreMultiplied);
+        return kOfxStatOK;
+    }
+    if (!std::strcmp(action, kOfxActionBeginInstanceChanged) || !std::strcmp(action, kOfxActionEndInstanceChanged)) {
+        return kOfxStatOK;
+    }
+    if (!std::strcmp(action, kOfxActionInstanceChanged)) {
+        char* name = nullptr;
+        prop->propGetString(input, kOfxPropName, 0, &name);
+        if (!name) return kOfxStatReplyDefault;
+        char* reason = nullptr;
+        prop->propGetString(input, kOfxPropChangeReason, 0, &reason);
+        const bool userEdited = !reason || !std::strcmp(reason, kOfxChangeUserEdited);
+        auto& inst = instance(effect);
+        double time = 0;
+        prop->propGetDouble(input, kOfxPropTime, 0, &time);
+        if (!std::strcmp(name, "process")) {
+            if (inst.processing.load() || inst.armedProcess.load()) return kOfxStatOK;
+            if (!inst.isSourceConnected()) {
+                inst.setStatus("Connect a source clip first");
+                return kOfxStatOK;
+            }
+            if (inst.integer(inst.mode, time) != 0) param->paramSetValue(inst.mode, 0);
+            if (inst.integer(inst.persistCache, time) != 0) inst.ensureNodeId(time);
+            inst.cancelRequested.store(false);
+            inst.armedProcess.store(true);
+            inst.setActionButtons(true);
+            inst.setStatus("Starting shot...", true);
+        } else if (!std::strcmp(name, "cancelProcess")) {
+            if (inst.armedProcess.exchange(false)) {
+                inst.cancelRequested.store(false);
+                inst.setActionButtons(false);
+                inst.setStatus("Cancelled");
+            } else if (inst.processing.load()) {
+                inst.cancelRequested.store(true);
+                inst.setStatus("Cancelling...");
+            }
+        } else if (!std::strcmp(name, "screenColor")) {
+            if (userEdited && inst.integer(inst.screenColorMode, time) != 3) {
+                param->paramSetValue(inst.screenColorMode, 3);
+            }
+        } else if (!std::strcmp(name, "sampleAutoColor")) {
+            std::optional<std::array<float, 3>> autoCol;
+            if (auto cached = inst.cachedShot()) autoCol = cached->autoScreenColor();
+            if (!autoCol && !inst.processing.load()) {
+                const auto settings = inst.settings(time);
+                const auto key = shotSettings(inst, time, settings);
+                if (auto loaded = inst.loadOrGetShot(time, key)) autoCol = loaded->autoScreenColor();
+            }
+            if (!autoCol) {
+                std::shared_ptr<ckn::Keyer> eng;
+                { std::lock_guard lock(inst.mutex); eng = inst.engine; }
+                if (eng) autoCol = eng->lastAutoScreenColor();
+            }
+            if (autoCol) {
+                param->paramSetValue(inst.screenColor, double((*autoCol)[0]), double((*autoCol)[1]), double((*autoCol)[2]));
+                if (inst.integer(inst.screenColorMode, time) != 3) param->paramSetValue(inst.screenColorMode, 3);
+            } else {
+                inst.setStatus("Process shot or preview a Live frame first to sample Auto screen color");
+            }
+        } else if (!std::strcmp(name, "modelFolder")) {
+            if (userEdited && !inst.initializing.load()) {
+                const auto val = trimPathUtf8(inst.text(inst.modelFolder, time));
+                if (val.empty()) {
+                    updateSavedModelsFolder("");
+                    inst.setStatus("Models folder reset to plugin default");
+                } else {
+                    std::error_code ec;
+                    const auto dir = pathFromUtf8(val);
+                    if (std::filesystem::is_directory(dir, ec)) {
+                        updateSavedModelsFolder(val);
+                        const bool hasCk = std::filesystem::is_regular_file(dir / "corridorkey_v2.safetensors", ec);
+                        const bool hasFn = std::filesystem::is_regular_file(dir / "foundations.safetensors", ec);
+                        inst.setStatus((hasCk && hasFn)
+                            ? "Models folder saved"
+                            : "Models folder saved (waiting for .safetensors files)");
+                    }
+                }
+            }
+        } else if (!std::strcmp(name, "cacheFolder")) {
+            if (userEdited && !inst.initializing.load()) {
+                const auto val = trimPathUtf8(inst.text(inst.cacheFolder, time));
+                if (val.empty()) {
+                    updateSavedCacheFolder("");
+                } else {
+                    std::error_code ec;
+                    const auto dir = pathFromUtf8(val);
+                    if (std::filesystem::is_directory(dir, ec) ||
+                        (!dir.parent_path().empty() && std::filesystem::is_directory(dir.parent_path(), ec))) {
+                        updateSavedCacheFolder(val);
+                    }
+                }
+            }
+        } else if (!std::strcmp(name, "parkVram") && !inst.processing.load() && !inst.armedProcess.load()) {
+            inst.releaseGpuLookResources();
+            std::shared_ptr<ckn::Keyer> eng;
+            { std::lock_guard lock(inst.mutex); eng = inst.engine; }
+            if (eng) eng->park();
+            inst.setStatus("VRAM released (session parked)");
+        } else if (!std::strcmp(name, "clearCache") && !inst.processing.load() && !inst.armedProcess.load()) {
+            const auto nodeDir = inst.nodeCacheDir(time, false);
+            inst.replaceShot(nullptr);
+            if (!nodeDir.empty()) ckn::clearPersistentNodeCache(nodeDir);
+            const auto usage = ckn::measureCacheFolder(inst.cacheRootFolder(time));
+            std::string msg = "Node cache cleared";
+            if (usage.shots > 0) msg += " · folder: " + std::to_string(usage.shots) + " shots, " + ckn::formatByteSize(usage.bytes);
+            inst.setStatus(msg, true);
+        } else if (!std::strcmp(name, "checkUpdate") || !std::strcmp(name, "installUpdate")) {
+            const bool doInstall = !std::strcmp(name, "installUpdate");
+            if (inst.updaterBusy.exchange(true)) return kOfxStatOK;
+            const auto updater = locateUpdaterExe();
+            if (!updater) {
+                inst.updaterBusy.store(false);
+                param->paramSetValue(inst.updateStatus, "Portable mode — run CorridorKeySetup.exe to enable auto-updates");
+                return kOfxStatOK;
+            }
+            param->paramSetValue(inst.updateStatus, doInstall ? "Downloading & verifying update..." : "Checking GitHub Releases...");
+            std::thread oldThread;
+            {
+                std::lock_guard lock(inst.updaterMutex);
+                oldThread = std::move(inst.updaterThread);
+                inst.updaterThread = std::thread([&inst, updater = *updater, doInstall] {
+                    std::string finalMsg;
+                    try {
+                        const auto res = runUpdaterHidden(updater, doInstall ? L"--update --quiet" : L"--check --quiet");
+                        const auto st = parseKeyValue(res.output, "STATUS");
+                        if (st == "UP_TO_DATE") {
+                            finalMsg = "v" CKN_VERSION_STR " — up to date";
+                        } else if (st == "UPDATE_AVAILABLE") {
+                            const auto lat = parseKeyValue(res.output, "LATEST");
+                            finalMsg = "Update available: v" + lat + " (click Install Update)";
+                        } else if (st == "UPDATED") {
+                            const auto ver = parseKeyValue(res.output, "VERSION");
+                            finalMsg = "Updated to v" + ver + " — restart Resolve to apply";
+                        } else {
+                            const auto msg = parseKeyValue(res.output, "MESSAGE");
+                            finalMsg = msg.empty() ? ("Updater failed (exit " + std::to_string(res.exitCode) + ")") : msg;
+                        }
+                    } catch (const std::exception& err) {
+                        finalMsg = err.what();
+                    }
+                    param->paramSetValue(inst.updateStatus, finalMsg.c_str());
+                    inst.updaterBusy.store(false);
+                });
+            }
+            if (oldThread.joinable()) oldThread.join();
+        } else if (!std::strcmp(name, "downloadModels")) {
+            const auto updater = locateUpdaterExe();
+            if (!updater) {
+                param->paramSetValue(inst.updateStatus, "CorridorKeyUpdater.exe not found — run CorridorKeySetup.exe");
+            } else if (launchUpdaterConsole(*updater, L"--install-models")) {
+                param->paramSetValue(inst.updateStatus, "Model downloader opened in console window...");
+            } else {
+                param->paramSetValue(inst.updateStatus, "Could not launch model downloader");
+            }
+        } else if (!std::strcmp(name, "Source") || !std::strcmp(name, "AlphaHint")) {
+            inst.replaceShot(nullptr);
+        }
+        return kOfxStatOK;
+    }
+    if (!std::strcmp(action, kOfxActionUnload) ||
+        !std::strcmp(action, kOfxImageEffectActionBeginSequenceRender) || !std::strcmp(action, kOfxImageEffectActionEndSequenceRender)) return kOfxStatOK;
+    return kOfxStatReplyDefault;
+}
+OfxStatus entry(const char* action, const void* handle, OfxPropertySetHandle input, OfxPropertySetHandle output) noexcept {
+    auto effect = reinterpret_cast<OfxImageEffectHandle>(const_cast<void*>(handle));
+    try { return dispatch(action, effect, input, output); }
+    catch (const std::bad_alloc&) { return kOfxStatErrMemory; }
+    catch (const std::exception& error) {
+        if (message && effect) message->setPersistentMessage(effect, kOfxMessageError, "CorridorKeyNative", "%s", error.what());
+        OutputDebugStringA((std::string("CorridorKey Native: ") + error.what() + "\n").c_str());
+        return kOfxStatFailed;
+    } catch (...) { return kOfxStatErrFatal; }
+}
+OfxPlugin plugin{kOfxImageEffectPluginApi, 1, "dev.corridorkey.native", CKN_VERSION_MAJOR, CKN_VERSION_MINOR, setHost, entry};
+}
+extern "C" __declspec(dllexport) int OfxGetNumberOfPlugins() { return 1; }
+extern "C" __declspec(dllexport) OfxPlugin* OfxGetPlugin(int index) { return index == 0 ? &plugin : nullptr; }

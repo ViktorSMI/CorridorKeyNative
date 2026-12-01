@@ -1,0 +1,15 @@
+PTX programs assembled into Blackwell cubins during the build and embedded as
+RCDATA into the final executable or OFX library.
+No PTX file, shader compiler, ONNX Runtime, CUDA runtime, cuDNN or cuBLAS DLL is
+loaded from the deployment folder at run time. Programs are sent directly to
+the installed NVIDIA driver through nvcuda.dll.
+
+Initial SM 12.0 programs:
+https://github.com/alphastrata/CorridorKey2.0/tree/master/corridorkey/ptx/bin/sm_120
+Source GPU kernels:
+https://github.com/alphastrata/CorridorKey2.0/tree/master/kernels
+Retrieved: 2026-11-30.
+The model and upstream kernel code retain the Corridor Key Licence.
+See ../../../licenses/CorridorKey-LICENSE.txt from the project root.
+
+Host orchestration, tensor lifetime, file readers and OFX integration are C++.

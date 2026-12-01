@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Project DefaultTargets="Build" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+  <ItemGroup Label="ProjectConfigurations"><ProjectConfiguration Include="Release|x64"><Configuration>Release</Configuration><Platform>x64</Platform></ProjectConfiguration></ItemGroup>
+  <PropertyGroup Label="Globals"><ProjectGuid>{092B6E9B-BDE3-4DA1-948D-47980F404E2D}</ProjectGuid><WindowsTargetPlatformVersion>10.0</WindowsTargetPlatformVersion></PropertyGroup>
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.Default.props" />
+  <PropertyGroup Label="Configuration"><ConfigurationType>DynamicLibrary</ConfigurationType><PlatformToolset>v143</PlatformToolset><CharacterSet>Unicode</CharacterSet><UseDebugLibraries>false</UseDebugLibraries></PropertyGroup>
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.props" />
+  <Import Project="BuildSettings.props" />
+  <PropertyGroup><OutDir>$(MSBuildThisFileDirectory)ofx\CorridorKeyNative.ofx.bundle\Contents\Win64\</OutDir><IntDir>$(MSBuildThisFileDirectory)build\obj\CorridorKeyNative\</IntDir><TargetName>CorridorKeyNative</TargetName><TargetExt>.ofx</TargetExt></PropertyGroup>
+  <ItemDefinitionGroup><Link><ImportLibrary>$(IntDir)CorridorKeyNative.lib</ImportLibrary></Link></ItemDefinitionGroup>
+  <ItemGroup><ClCompile Include="Core\OfxShim.cpp" /></ItemGroup>
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
+</Project>

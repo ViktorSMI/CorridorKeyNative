@@ -1,0 +1,41 @@
+# Build outputs & intermediate files
+build/
+bin/
+ofx/
+dist/
+x64/
+Release/
+Debug/
+*.obj
+*.pdb
+*.ilk
+*.exp
+*.lib
+*.cubin
+*.tlog
+*.log
+*.res
+*.idb
+
+# Visual Studio local state
+.vs/
+*.user
+*.suo
+*.sln.docstates
+
+# Large local weights, archives & test media (distributed via GitHub Releases)
+models/
+validation/
+*.safetensors
+*.pt
+*.npz
+*.zip
+*.7z
+*.mov
+*.mp4
+*.exr
+
+# OS / editor noise
+Thumbs.db
+Desktop.ini
+.DS_Store

@@ -1,0 +1,13 @@
+#include <winres.h>
+501 RCDATA "ck_ops.cubin"
+502 RCDATA "ck_glue.cubin"
+503 RCDATA "ck_gemm.cubin"
+504 RCDATA "ck_dw.cubin"
+505 RCDATA "ck_attn.cubin"
+506 RCDATA "pixels.cubin"
+511 RCDATA "ck_ops_sm80.cubin"
+512 RCDATA "ck_glue_sm80.cubin"
+513 RCDATA "ck_gemm_sm80.cubin"
+514 RCDATA "ck_dw_sm80.cubin"
+515 RCDATA "ck_attn_sm80.cubin"
+516 RCDATA "pixels_sm80.cubin"

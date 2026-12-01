@@ -1,0 +1,39 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Project xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+  <ItemGroup>
+    <ClCompile Include="Engine\Image\Image.cpp" />
+    <ClCompile Include="Engine\Image\ExrCodec.cpp" />
+    <ClCompile Include="Engine\Image\GpuImage.cpp" />
+    <ClCompile Include="Engine\Weights\Weights.cpp" />
+    <ClCompile Include="Engine\Gpu\GpuContext.cpp" />
+    <ClCompile Include="Engine\Gpu\MatrixMultiply.cpp" />
+    <ClCompile Include="Engine\Layers\TensorOperations.cpp" />
+    <ClCompile Include="Engine\Layers\Attention.cpp" />
+    <ClCompile Include="Engine\Layers\VisionTransformer.cpp" />
+    <ClCompile Include="Engine\Layers\CorridorBlock.cpp" />
+    <ClCompile Include="Engine\Model\WeightLoader.cpp" />
+    <ClCompile Include="Engine\Model\Foundations.cpp" />
+    <ClCompile Include="Engine\Model\KeyingStages.cpp" />
+    <ClCompile Include="Features\Keying\Keyer.cpp" />
+    <ClCompile Include="Features\Keying\ShotCache.cpp" />
+    <ResourceCompile Include="Engine\Gpu\Kernels.rc" />
+  </ItemGroup>
+  <ItemGroup>
+    <CudaKernel Include="$(MSBuildThisFileDirectory)Engine\Gpu\Kernels\ck_*.ptx" />
+  </ItemGroup>
+  <ItemDefinitionGroup>
+    <ResourceCompile><AdditionalIncludeDirectories>$(IntDir);%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories></ResourceCompile>
+  </ItemDefinitionGroup>
+  <Target Name="AssembleGpuKernels" BeforeTargets="ResourceCompile"
+      Inputs="@(CudaKernel);$(MSBuildThisFileFullPath)" Outputs="@(CudaKernel->'$(IntDir)%(Filename).cubin');@(CudaKernel->'$(IntDir)%(Filename)_sm80.cubin')">
+    <MakeDir Directories="$(IntDir)" />
+    <Exec Command="&quot;$(CudaSdk)\bin\ptxas.exe&quot; -arch=sm_120 -O3 &quot;%(CudaKernel.FullPath)&quot; -o &quot;$(IntDir)%(CudaKernel.Filename).cubin&quot;" />
+    <Exec Command="&quot;$(CudaSdk)\bin\ptxas.exe&quot; -arch=sm_80 -O3 &quot;%(CudaKernel.FullPath)&quot; -o &quot;$(IntDir)%(CudaKernel.Filename)_sm80.cubin&quot;" />
+  </Target>
+  <Target Name="CompilePixelKernels" BeforeTargets="ResourceCompile"
+      Inputs="$(MSBuildProjectDirectory)\Engine\Image\PixelKernels.cu;$(MSBuildThisFileFullPath)" Outputs="$(IntDir)pixels.cubin;$(IntDir)pixels_sm80.cubin">
+    <MakeDir Directories="$(IntDir)" />
+    <Exec Command="&quot;$(CudaSdk)\bin\nvcc.exe&quot; --cubin -arch=sm_120 -ccbin &quot;$(VCToolsInstallDir)bin\Hostx64\x64&quot; &quot;$(MSBuildProjectDirectory)\Engine\Image\PixelKernels.cu&quot; -o &quot;$(IntDir)pixels.cubin&quot;" />
+    <Exec Command="&quot;$(CudaSdk)\bin\nvcc.exe&quot; --cubin -arch=sm_80 -ccbin &quot;$(VCToolsInstallDir)bin\Hostx64\x64&quot; &quot;$(MSBuildProjectDirectory)\Engine\Image\PixelKernels.cu&quot; -o &quot;$(IntDir)pixels_sm80.cubin&quot;" />
+  </Target>
+</Project>
