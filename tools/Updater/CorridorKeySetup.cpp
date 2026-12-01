@@ -231,39 +231,50 @@ struct HttpResponse {
 
 HttpResponse httpGetString(const std::string& urlUtf8, const std::wstring& proxy) {
     const auto u = crackUrl(utf8ToWide(urlUtf8));
-    auto session = openHttpSession(proxy);
-    WinHttpHandle conn(WinHttpConnect(session.h, u.host.c_str(), u.port, 0));
-    if (!conn) throw std::runtime_error("WinHttpConnect failed (" + std::to_string(GetLastError()) + ")");
-    const DWORD flags = u.https ? WINHTTP_FLAG_SECURE : 0;
-    WinHttpHandle req(WinHttpOpenRequest(conn.h, L"GET", u.pathAndQuery.c_str(), nullptr,
-                                         WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, flags));
-    if (!req) throw std::runtime_error("WinHttpOpenRequest failed (" + std::to_string(GetLastError()) + ")");
-    DWORD redirectPolicy = WINHTTP_OPTION_REDIRECT_POLICY_ALWAYS;
-    WinHttpSetOption(req.h, WINHTTP_OPTION_REDIRECT_POLICY, &redirectPolicy, sizeof(redirectPolicy));
-    WinHttpAddRequestHeaders(req.h, L"Accept: application/json\r\n", static_cast<DWORD>(-1), WINHTTP_ADDREQ_FLAG_ADD);
+    for (int attempt = 0; attempt < 3; ++attempt) {
+        try {
+            auto session = openHttpSession(proxy);
+            WinHttpHandle conn(WinHttpConnect(session.h, u.host.c_str(), u.port, 0));
+            if (!conn) throw std::runtime_error("WinHttpConnect failed (" + std::to_string(GetLastError()) + ")");
+            const DWORD flags = u.https ? WINHTTP_FLAG_SECURE : 0;
+            WinHttpHandle req(WinHttpOpenRequest(conn.h, L"GET", u.pathAndQuery.c_str(), nullptr,
+                                                 WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, flags));
+            if (!req) throw std::runtime_error("WinHttpOpenRequest failed (" + std::to_string(GetLastError()) + ")");
+            DWORD redirectPolicy = WINHTTP_OPTION_REDIRECT_POLICY_ALWAYS;
+            WinHttpSetOption(req.h, WINHTTP_OPTION_REDIRECT_POLICY, &redirectPolicy, sizeof(redirectPolicy));
+            WinHttpAddRequestHeaders(req.h, L"Accept: application/json\r\n", static_cast<DWORD>(-1), WINHTTP_ADDREQ_FLAG_ADD);
 
-    if (!WinHttpSendRequest(req.h, WINHTTP_NO_ADDITIONAL_HEADERS, 0, WINHTTP_NO_REQUEST_DATA, 0, 0, 0) ||
-        !WinHttpReceiveResponse(req.h, nullptr)) {
-        throw std::runtime_error("HTTPS request failed (" + std::to_string(GetLastError()) + ") for " + urlUtf8);
-    }
+            if (!WinHttpSendRequest(req.h, WINHTTP_NO_ADDITIONAL_HEADERS, 0, WINHTTP_NO_REQUEST_DATA, 0, 0, 0) ||
+                !WinHttpReceiveResponse(req.h, nullptr)) {
+                throw std::runtime_error("HTTPS request failed (" + std::to_string(GetLastError()) + ") for " + urlUtf8);
+            }
 
-    DWORD status = 0, statusSize = sizeof(status);
-    WinHttpQueryHeaders(req.h, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
-                        WINHTTP_HEADER_NAME_BY_INDEX, &status, &statusSize, WINHTTP_NO_HEADER_INDEX);
-    std::string body;
-    std::vector<char> chunk(65536);
-    while (true) {
-        DWORD avail = 0;
-        if (!WinHttpQueryDataAvailable(req.h, &avail)) throw std::runtime_error("WinHttpQueryDataAvailable failed");
-        if (avail == 0) break;
-        const DWORD toRead = std::min<DWORD>(avail, DWORD(chunk.size()));
-        DWORD read = 0;
-        if (!WinHttpReadData(req.h, chunk.data(), toRead, &read)) throw std::runtime_error("WinHttpReadData failed");
-        if (read == 0) break;
-        body.append(chunk.data(), read);
-        if (body.size() > (size_t(8) << 20)) throw std::runtime_error("HTTP response too large");
+            DWORD status = 0, statusSize = sizeof(status);
+            WinHttpQueryHeaders(req.h, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                                WINHTTP_HEADER_NAME_BY_INDEX, &status, &statusSize, WINHTTP_NO_HEADER_INDEX);
+            if (status >= 500 || status == 429) {
+                throw std::runtime_error("HTTP " + std::to_string(status) + " for " + urlUtf8);
+            }
+            std::string body;
+            std::vector<char> chunk(65536);
+            while (true) {
+                DWORD avail = 0;
+                if (!WinHttpQueryDataAvailable(req.h, &avail)) throw std::runtime_error("WinHttpQueryDataAvailable failed");
+                if (avail == 0) break;
+                const DWORD toRead = std::min<DWORD>(avail, DWORD(chunk.size()));
+                DWORD read = 0;
+                if (!WinHttpReadData(req.h, chunk.data(), toRead, &read)) throw std::runtime_error("WinHttpReadData failed");
+                if (read == 0) break;
+                body.append(chunk.data(), read);
+                if (body.size() > (size_t(8) << 20)) throw std::runtime_error("HTTP response too large");
+            }
+            return {status, std::move(body)};
+        } catch (const std::exception&) {
+            if (attempt + 1 >= 3) throw;
+            Sleep(350 * DWORD(attempt + 1));
+        }
     }
-    return {status, std::move(body)};
+    throw std::runtime_error("HTTPS request failed for " + urlUtf8);
 }
 
 void httpDownloadFile(const std::string& urlUtf8, const fs::path& destPath, uint64_t expectedBytes,
@@ -312,6 +323,9 @@ void httpDownloadFile(const std::string& urlUtf8, const fs::path& destPath, uint
             DWORD status = 0, statusSize = sizeof(status);
             WinHttpQueryHeaders(req.h, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
                                 WINHTTP_HEADER_NAME_BY_INDEX, &status, &statusSize, WINHTTP_NO_HEADER_INDEX);
+            if (status >= 500 || status == 429) {
+                throw std::runtime_error("HTTP " + std::to_string(status) + " for " + urlUtf8);
+            }
             if (status == 416 && expectedBytes > 0 && existingOffset == expectedBytes) {
                 MoveFileExW(partial.c_str(), destPath.c_str(), MOVEFILE_REPLACE_EXISTING);
                 return;
@@ -443,6 +457,8 @@ struct ReleaseManifest {
     std::string coreSha256;
     std::string shimUrl;
     std::string shimSha256;
+    std::string setupUrl;
+    std::string setupSha256;
 };
 
 ReleaseManifest fetchLatestRelease(const std::string& repo, const std::wstring& proxy) {
@@ -461,6 +477,8 @@ ReleaseManifest fetchLatestRelease(const std::string& repo, const std::wstring& 
         m.coreSha256 = toLowerAscii(jsonStringField(resp.body, "core_sha256").value_or(""));
         m.shimUrl = jsonStringField(resp.body, "shim_url").value_or("");
         m.shimSha256 = toLowerAscii(jsonStringField(resp.body, "shim_sha256").value_or(""));
+        m.setupUrl = jsonStringField(resp.body, "setup_url").value_or("");
+        m.setupSha256 = toLowerAscii(jsonStringField(resp.body, "setup_sha256").value_or(""));
         if (!ckn::versioning::isSafeVersionString(m.version) || m.coreZipUrl.empty()) {
             throw std::runtime_error("Malformed latest.json manifest from " + repo);
         }
@@ -571,13 +589,33 @@ void activateCoreVersion(const fs::path& installRoot, const std::string& version
     if (!quiet) std::cout << "Activated CorridorKeyCore v" << version << " -> " << dstDll.string() << "\n";
 }
 
-void copySelfAsUpdater(const fs::path& installRoot) {
-    const fs::path self = exePath();
+void installUpdaterBinary(const fs::path& srcExe, const fs::path& installRoot) {
     const fs::path target = installRoot / L"CorridorKeyUpdater.exe";
+    const fs::path oldTarget = installRoot / L"CorridorKeyUpdater.exe.old";
     std::error_code ec;
-    if (fs::exists(target, ec) && fs::equivalent(self, target, ec)) return;
     fs::create_directories(installRoot, ec);
-    CopyFileW(self.c_str(), target.c_str(), FALSE); // Best effort (may be locked if another updater runs).
+    DeleteFileW(oldTarget.c_str()); // Clean up any leftover from a previous self-update.
+    if (fs::is_regular_file(target, ec)) {
+        if (fs::equivalent(srcExe, target, ec)) return;
+        if (sha256FileHex(srcExe) == sha256FileHex(target)) return;
+        // Rename running updater aside (Windows allows renaming a running .exe, then writing the new one in place).
+        MoveFileExW(target.c_str(), oldTarget.c_str(), MOVEFILE_REPLACE_EXISTING);
+    }
+    if (!CopyFileW(srcExe.c_str(), target.c_str(), FALSE)) {
+        // Restore old binary if copy failed.
+        if (fs::is_regular_file(oldTarget, ec) && !fs::is_regular_file(target, ec)) {
+            MoveFileExW(oldTarget.c_str(), target.c_str(), MOVEFILE_REPLACE_EXISTING);
+        }
+    }
+}
+
+void copySelfAsUpdater(const fs::path& installRoot) {
+    installUpdaterBinary(exePath(), installRoot);
+}
+
+bool ownsDedicatedConsole() {
+    DWORD pids[2]{};
+    return GetConsoleProcessList(pids, 2) == 1;
 }
 
 struct UpstreamWeight {
@@ -767,6 +805,7 @@ int wmain(int argc, wchar_t** argv) {
         }
 
         const fs::path root = installDir.empty() ? defaultInstallRoot() : installDir;
+        DeleteFileW((root / L"CorridorKeyUpdater.exe.old").c_str());
         const fs::path settingsFile = root / L"settings.ini";
         auto ini = SettingsIni::load(settingsFile);
 
@@ -894,7 +933,26 @@ int wmain(int argc, wchar_t** argv) {
                 if (!noEnv) updateUserOfxPluginPath(root / L"ofx", false, quiet);
             }
             activateCoreVersion(root, latest.version, coreDll, quiet);
-            copySelfAsUpdater(root);
+            // Self-update CorridorKeyUpdater.exe if the release ships a newer setup binary.
+            if (!latest.setupUrl.empty()) {
+                const fs::path installedUpdater = root / L"CorridorKeyUpdater.exe";
+                const bool needUpdater = !fs::is_regular_file(installedUpdater, ec) ||
+                                         latest.setupSha256.empty() ||
+                                         sha256FileHex(installedUpdater) != latest.setupSha256;
+                if (needUpdater) {
+                    try {
+                        const fs::path setupTmp = tmpDir / L"CorridorKeySetup.exe";
+                        httpDownloadFile(latest.setupUrl, setupTmp, 0, proxy, "CorridorKeyUpdater v" + latest.version, quiet);
+                        if (latest.setupSha256.empty() || sha256FileHex(setupTmp) == latest.setupSha256) {
+                            installUpdaterBinary(setupTmp, root);
+                        }
+                    } catch (...) {
+                        // Non-fatal: core update already succeeded; keep existing updater.
+                    }
+                }
+            } else {
+                copySelfAsUpdater(root);
+            }
             fs::remove_all(tmpDir, ec);
             std::cout << "STATUS=UPDATED\nVERSION=" << latest.version << "\n";
             return 0;
@@ -903,7 +961,7 @@ int wmain(int argc, wchar_t** argv) {
         if (doInstallModels) {
             installAndOptimizeModels(modelsDir, proxy, forceModels, keepRaw, quiet);
             if (quiet) std::cout << "STATUS=MODELS_READY\n";
-            else if (pauseOnExit) {
+            else if (pauseOnExit || ownsDedicatedConsole()) {
                 std::cout << "\nModels are ready. Press Enter to close...";
                 std::string dummy;
                 std::getline(std::cin, dummy);
@@ -1002,7 +1060,7 @@ int wmain(int argc, wchar_t** argv) {
     } catch (const std::exception& err) {
         if (quiet) std::cout << "STATUS=ERROR\nMESSAGE=" << err.what() << "\n";
         else std::cerr << "\nERROR: " << err.what() << "\n";
-        if ((interactive || pauseOnExit) && !quiet) {
+        if ((interactive || pauseOnExit || ownsDedicatedConsole()) && !quiet) {
             std::cout << "\nPress Enter to close...";
             std::string dummy;
             std::getline(std::cin, dummy);

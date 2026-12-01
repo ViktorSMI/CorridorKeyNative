@@ -189,6 +189,15 @@ std::wstring wideAscii(std::string_view s) {
     return std::wstring(s.begin(), s.end());
 }
 
+UpdaterProcessResult runUpdaterCompat(const std::filesystem::path& exe, const std::wstring& baseArgs,
+                                      const std::wstring& curVerArg, DWORD timeoutMs) {
+    auto res = runUpdaterHidden(exe, baseArgs + curVerArg, timeoutMs);
+    if (res.exitCode != 0 && res.output.find("Unknown option") != std::string::npos) {
+        return runUpdaterHidden(exe, baseArgs, timeoutMs);
+    }
+    return res;
+}
+
 bool launchUpdaterConsole(const std::filesystem::path& exe, const std::wstring& args) {
     STARTUPINFOW si{};
     si.cb = sizeof(si);
@@ -1732,7 +1741,7 @@ OfxStatus dispatch(const char* action, OfxImageEffectHandle effect, OfxPropertyS
             auto runInstallNow = [&] {
                 param->paramSetValue(inst.updateStatus, "Downloading update...");
                 try {
-                    const auto res = runUpdaterHidden(*updater, L"--update --quiet" + curVerArg, 60000);
+                    const auto res = runUpdaterCompat(*updater, L"--update --quiet", curVerArg, 60000);
                     const auto st = parseKeyValue(res.output, "STATUS");
                     if (st == "UPDATED") {
                         const auto ver = parseKeyValue(res.output, "VERSION");
@@ -1767,7 +1776,7 @@ OfxStatus dispatch(const char* action, OfxImageEffectHandle effect, OfxPropertyS
             } else {
                 param->paramSetValue(inst.updateStatus, "Checking for updates...");
                 try {
-                    const auto res = runUpdaterHidden(*updater, L"--check --quiet" + curVerArg, 15000);
+                    const auto res = runUpdaterCompat(*updater, L"--check --quiet", curVerArg, 20000);
                     const auto st = parseKeyValue(res.output, "STATUS");
                     if (st == "UP_TO_DATE") {
                         param->paramSetValue(inst.updateStatus, "v" CKN_VERSION_STR " (up to date)");
@@ -1806,7 +1815,7 @@ OfxStatus dispatch(const char* action, OfxImageEffectHandle effect, OfxPropertyS
                 showNativeDialog(
                     "CorridorKeyUpdater.exe was not found.\n\nRun CorridorKeySetup.exe to download models.",
                     MB_OK | MB_ICONWARNING);
-            } else if (launchUpdaterConsole(*updater, L"--install-models --pause")) {
+            } else if (launchUpdaterConsole(*updater, L"--install-models")) {
                 param->paramSetValue(inst.updateStatus, "Downloading models in console window...");
             } else {
                 param->paramSetValue(inst.updateStatus, "Could not launch updater");
