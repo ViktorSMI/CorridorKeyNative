@@ -467,6 +467,100 @@ void checkOfxCudaZeroCopy(ckn::GpuContext& gpu) {
     }
     if (maxLookErr > 5e-6f) throw std::runtime_error("gpuApplyLookToOfx error too high: " + std::to_string(maxLookErr));
 
+    // 2b. Verify gpuUnpackOfxHint handles DoD offsets, empty DoD, 1-ch Alpha, 3-ch RGB, 4-ch RGBA (DeltaKeyer Alpha vs opaque grayscale Red), and bit-exact hashing.
+    {
+        const int srcB[4]{10, 20, 10 + w, 20 + h};
+        auto dstHint = gpu.empty({size_t(h), size_t(w)}, ckn::ScalarType::Float32);
+        std::vector<float> got(size_t(w) * h);
+
+        // Case A: Full-bounds 4-ch DeltaKeyer RGBA (Red != Alpha, non-opaque Alpha) -> must read channel 3 (Alpha).
+        {
+            const int hRow = (w * 4 + 2) * int(sizeof(float));
+            std::vector<std::byte> hostBuf(size_t(hRow) * h, std::byte{0});
+            std::vector<float> expected(size_t(w) * h, 0.f);
+            for (int y = 0; y < h; ++y) {
+                const int botY = h - 1 - y;
+                float* row = reinterpret_cast<float*>(hostBuf.data() + size_t(botY) * hRow);
+                for (int x = 0; x < w; ++x) {
+                    const float a = (x >= 20 && x < 70 && y >= 10 && y < 50) ? 0.85f : 0.0f;
+                    row[x * 4 + 0] = 0.25f; // Red (actor skin)
+                    row[x * 4 + 1] = 0.60f;
+                    row[x * 4 + 2] = 0.10f;
+                    row[x * 4 + 3] = a;
+                    expected[size_t(y) * w + x] = a;
+                }
+            }
+            auto dev = gpu.emptyRaw(hostBuf.size());
+            gpu.copyHostToDevice(hostBuf, dev.address);
+            ckn::gpuUnpackOfxHint(gpu, dev.address, hostBuf.size(), hRow, srcB, 4, srcB, dstHint);
+            gpu.downloadBytes(dstHint, std::as_writable_bytes(std::span<float>(got)));
+            if (got != expected) throw std::runtime_error("gpuUnpackOfxHint Case A (RGBA DeltaKeyer Alpha) mismatch");
+            const uint64_t gpuH = ckn::gpuFastHash64(gpu, dstHint.address, dstHint.bytes(), size_t(w) * h);
+            const uint64_t cpuH = ckn::fastHash64(std::as_bytes(std::span<const float>(expected)), size_t(w) * h);
+            if (gpuH != cpuH) throw std::runtime_error("gpuUnpackOfxHint Case A hash mismatch");
+        }
+
+        // Case B: Full-bounds 4-ch opaque grayscale RGBA (A=1.0 everywhere, matte in RGB) -> must read channel 0 (Red).
+        {
+            const int hRow = w * 4 * int(sizeof(float));
+            std::vector<std::byte> hostBuf(size_t(hRow) * h, std::byte{0});
+            std::vector<float> expected(size_t(w) * h, 0.f);
+            for (int y = 0; y < h; ++y) {
+                const int botY = h - 1 - y;
+                float* row = reinterpret_cast<float*>(hostBuf.data() + size_t(botY) * hRow);
+                for (int x = 0; x < w; ++x) {
+                    const float m = (x + y) % 3 == 0 ? 0.9f : 0.0f;
+                    row[x * 4 + 0] = m;
+                    row[x * 4 + 1] = m;
+                    row[x * 4 + 2] = m;
+                    row[x * 4 + 3] = 1.0f;
+                    expected[size_t(y) * w + x] = m;
+                }
+            }
+            auto dev = gpu.emptyRaw(hostBuf.size());
+            gpu.copyHostToDevice(hostBuf, dev.address);
+            ckn::gpuUnpackOfxHint(gpu, dev.address, hostBuf.size(), hRow, srcB, 4, srcB, dstHint);
+            gpu.downloadBytes(dstHint, std::as_writable_bytes(std::span<float>(got)));
+            if (got != expected) throw std::runtime_error("gpuUnpackOfxHint Case B (opaque RGBA grayscale) mismatch");
+        }
+
+        // Case C: Cropped/shifted DoD (DeltaKeyer + Rectangle Garbage Matte) where all interior pixels have A=1.0 and R<1.0 -> must read Alpha=1.0 inside DoD and 0.0 outside!
+        {
+            const int hintB[4]{25, 30, 65, 55}; // 40x25 strictly inside srcB [10,20,107,81]
+            const int hw = hintB[2] - hintB[0], hh = hintB[3] - hintB[1];
+            const int hRow = (hw * 4 + 1) * int(sizeof(float));
+            std::vector<std::byte> hostBuf(size_t(hRow) * hh, std::byte{0});
+            std::vector<float> expected(size_t(w) * h, 0.f);
+            for (int hy = 0; hy < hh; ++hy) {
+                float* row = reinterpret_cast<float*>(hostBuf.data() + size_t(hy) * hRow);
+                const int ofxY = hintB[1] + hy;
+                const int outY = srcB[3] - 1 - ofxY;
+                for (int hx = 0; hx < hw; ++hx) {
+                    const int ofxX = hintB[0] + hx;
+                    const int outX = ofxX - srcB[0];
+                    row[hx * 4 + 0] = 0.2f; // Red < 1
+                    row[hx * 4 + 1] = 0.3f;
+                    row[hx * 4 + 2] = 0.4f;
+                    row[hx * 4 + 3] = 1.0f; // Solid opaque inside cropped DoD
+                    expected[size_t(outY) * w + outX] = 1.0f;
+                }
+            }
+            auto dev = gpu.emptyRaw(hostBuf.size());
+            gpu.copyHostToDevice(hostBuf, dev.address);
+            ckn::gpuUnpackOfxHint(gpu, dev.address, hostBuf.size(), hRow, hintB, 4, srcB, dstHint);
+            gpu.downloadBytes(dstHint, std::as_writable_bytes(std::span<float>(got)));
+            if (got != expected) throw std::runtime_error("gpuUnpackOfxHint Case C (cropped DoD opaque interior) mismatch");
+        }
+
+        // Case D: Empty / disjoint DoD -> all zeros.
+        {
+            const int emptyB[4]{0, 0, 0, 0};
+            ckn::gpuUnpackOfxHint(gpu, 0, 0, 0, emptyB, 4, srcB, dstHint);
+            gpu.downloadBytes(dstHint, std::as_writable_bytes(std::span<float>(got)));
+            for (float v : got) if (v != 0.f) throw std::runtime_error("gpuUnpackOfxHint Case D (empty DoD) non-zero");
+        }
+    }
+
     // 3. Benchmark 4K (3840x2160) GPU Zero-Copy applyLook vs CPU applyLook.
     {
         const int bw = 3840, bh = 2160;

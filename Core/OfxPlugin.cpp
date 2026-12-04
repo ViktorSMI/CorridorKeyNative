@@ -4,6 +4,7 @@
 #include <winhttp.h>
 #include <bcrypt.h>
 #include "Core/Version.h"
+#include "Engine/Common/FastHash.h"
 #include "Engine/Common/Parallel.h"
 #include "Features/Keying/Keyer.h"
 #include "Features/Keying/ShotCache.h"
@@ -58,7 +59,7 @@ std::filesystem::path localAppDataInstallRoot() {
     return {};
 }
 
-std::filesystem::path projectRoot() {
+std::optional<std::filesystem::path> tryProjectRoot() {
     HMODULE module = nullptr;
     GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
                       reinterpret_cast<const wchar_t*>(&moduleAnchor), &module);
@@ -74,7 +75,39 @@ std::filesystem::path projectRoot() {
         std::error_code ec;
         if (std::filesystem::is_directory(appRoot / "models", ec)) return appRoot;
     }
+    return std::nullopt;
+}
+
+std::filesystem::path projectRoot() {
+    if (auto root = tryProjectRoot()) return *root;
     throw std::runtime_error("Models not found. Use Download Models under Updates or set Models Folder.");
+}
+
+void logPluginError(const char* action, const char* detail) noexcept {
+    try {
+        static std::mutex logMutex;
+        std::lock_guard lock(logMutex);
+        const auto appRoot = localAppDataInstallRoot();
+        const auto logPath = appRoot.empty()
+            ? (std::filesystem::temp_directory_path() / L"CorridorKeyNative" / L"last_error.log")
+            : (appRoot / L"last_error.log");
+        std::error_code ec;
+        std::filesystem::create_directories(logPath.parent_path(), ec);
+        auto openMode = std::ios::binary | std::ios::app;
+        if (std::filesystem::is_regular_file(logPath, ec) && std::filesystem::file_size(logPath, ec) > 65536) {
+            openMode = std::ios::binary | std::ios::trunc;
+        }
+        std::ofstream out(logPath, openMode);
+        if (!out) return;
+        SYSTEMTIME st{};
+        GetLocalTime(&st);
+        char ts[48];
+        std::snprintf(ts, sizeof(ts), "%04u-%02u-%02u %02u:%02u:%02u",
+                      st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond);
+        out << ts << " [v" CKN_VERSION_STR "] " << (action ? action : "?") << ": "
+            << (detail ? detail : "unknown error") << "\n";
+        out.flush();
+    } catch (...) {}
 }
 
 std::optional<std::filesystem::path> locateUpdaterExe() {
@@ -230,7 +263,7 @@ std::optional<std::string> extractJsonString(std::string_view json, std::string_
 }
 
 // Dynamic WinHTTP download + BCrypt SHA-256 so CorridorKeyCore.dll keeps static imports strictly KERNEL32.dll only.
-std::string dynamicHttpsGet(const std::string& urlUtf8, size_t maxBytes) {
+std::string dynamicHttpsGet(const std::string& urlUtf8, size_t maxBytes, int maxAttempts = 3, int timeoutMs = 15000) {
     static HMODULE wh = LoadLibraryExW(L"winhttp.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
     if (!wh) throw std::runtime_error("winhttp.dll unavailable");
     auto load = [&](auto& fn, const char* nm) -> bool {
@@ -277,7 +310,13 @@ std::string dynamicHttpsGet(const std::string& urlUtf8, size_t maxBytes) {
         ~HandleGuard() { if (h && close) close(h); }
     };
 
-    for (int attempt = 0; attempt < 3; ++attempt) {
+    const int attempts = std::max(1, maxAttempts);
+    const int resolveTo = std::min(timeoutMs, 8000);
+    const int connectTo = std::min(timeoutMs, 8000);
+    const int sendTo = timeoutMs;
+    const int recvTo = timeoutMs <= 5000 ? timeoutMs : std::max(timeoutMs, 20000);
+
+    for (int attempt = 0; attempt < attempts; ++attempt) {
         try {
             HINTERNET hSess = openFn(userAgent.c_str(), WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
                                      WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
@@ -285,7 +324,7 @@ std::string dynamicHttpsGet(const std::string& urlUtf8, size_t maxBytes) {
                                        WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
             HandleGuard sess{hSess, closeFn};
             if (!sess.h) throw std::runtime_error("WinHttpOpen failed");
-            setToFn(sess.h, 8000, 8000, 15000, 20000);
+            setToFn(sess.h, resolveTo, connectTo, sendTo, recvTo);
             DWORD protocols = WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2 | WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_3;
             if (!setOptFn(sess.h, WINHTTP_OPTION_SECURE_PROTOCOLS, &protocols, sizeof(protocols))) {
                 protocols = WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2;
@@ -322,7 +361,7 @@ std::string dynamicHttpsGet(const std::string& urlUtf8, size_t maxBytes) {
             }
             return body;
         } catch (const std::exception&) {
-            if (attempt + 1 >= 3) throw;
+            if (attempt + 1 >= attempts) throw;
             Sleep(350 * DWORD(attempt + 1));
         }
     }
@@ -372,24 +411,32 @@ std::string dynamicSha256Hex(std::string_view bytes) {
 std::string configuredUpdateRepo();
 
 // Downloads and SHA-256 verifies the latest CorridorKeyUpdater.exe into %LOCALAPPDATA%\CorridorKeyNative\.
-std::optional<std::filesystem::path> bootstrapUpdaterExe() {
+std::optional<std::filesystem::path> bootstrapUpdaterExe(int maxAttempts = 3, int timeoutMs = 15000) {
     const auto appRoot = localAppDataInstallRoot();
     if (appRoot.empty()) return std::nullopt;
     const std::string repo = configuredUpdateRepo();
     if (repo.empty() || repo.find('/') == std::string::npos) return std::nullopt;
-    const std::string manifest = dynamicHttpsGet("https://github.com/" + repo + "/releases/latest/download/latest.json", size_t(2) << 20);
+    const std::string manifest = dynamicHttpsGet("https://github.com/" + repo + "/releases/latest/download/latest.json",
+                                                 size_t(2) << 20, maxAttempts, timeoutMs);
     const auto setupUrl = extractJsonString(manifest, "setup_url");
     if (!setupUrl || setupUrl->empty()) return std::nullopt;
     auto setupSha = extractJsonString(manifest, "setup_sha256").value_or("");
     for (char& c : setupSha) if (c >= 'A' && c <= 'Z') c = char(c - 'A' + 'a');
-    const std::string exeBytes = dynamicHttpsGet(*setupUrl, size_t(16) << 20);
+    std::error_code ec;
+    const auto target = appRoot / L"CorridorKeyUpdater.exe";
+    if (!setupSha.empty() && std::filesystem::is_regular_file(target, ec)) {
+        std::ifstream in(target, std::ios::binary);
+        if (in) {
+            std::string cur((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+            if (cur.size() >= 65536 && dynamicSha256Hex(cur) == setupSha) return target;
+        }
+    }
+    const std::string exeBytes = dynamicHttpsGet(*setupUrl, size_t(16) << 20, maxAttempts, timeoutMs);
     if (exeBytes.size() < 65536 || exeBytes[0] != 'M' || exeBytes[1] != 'Z') return std::nullopt;
     if (!setupSha.empty() && dynamicSha256Hex(exeBytes) != setupSha) {
         throw std::runtime_error("SHA-256 mismatch downloading CorridorKeyUpdater.exe");
     }
-    std::error_code ec;
     std::filesystem::create_directories(appRoot, ec);
-    const auto target = appRoot / L"CorridorKeyUpdater.exe";
     const auto tmp = appRoot / L"CorridorKeyUpdater.exe.tmp";
     const auto old = appRoot / L"CorridorKeyUpdater.exe.old";
     {
@@ -522,6 +569,143 @@ std::string configuredUpdateRepo() {
     return CKN_GITHUB_REPO;
 }
 
+bool autoUpdateCheckEnabled() {
+    const auto prefs = loadUserPrefs();
+    for (const auto& [k, v] : prefs.extras) {
+        if (k == "auto_update_check") {
+            return !(v == "0" || v == "false" || v == "False" || v == "FALSE" || v == "off" || v == "no");
+        }
+    }
+    return true;
+}
+
+std::optional<std::array<int, 3>> parseSemverTuple(std::string_view s) {
+    while (!s.empty() && (s.front() == ' ' || s.front() == '\t' || s.front() == 'v' || s.front() == 'V')) s.remove_prefix(1);
+    if (s.empty() || s.front() < '0' || s.front() > '9') return std::nullopt;
+    std::array<int, 3> parts{0, 0, 0};
+    size_t pos = 0;
+    for (int idx = 0; idx < 3; ++idx) {
+        if (pos >= s.size()) break;
+        if (s[pos] < '0' || s[pos] > '9') {
+            if (idx == 0) return std::nullopt;
+            break;
+        }
+        int val = 0;
+        while (pos < s.size() && s[pos] >= '0' && s[pos] <= '9') {
+            val = val * 10 + (s[pos] - '0');
+            if (val > 1000000) return std::nullopt;
+            ++pos;
+        }
+        parts[idx] = val;
+        if (pos < s.size() && s[pos] == '.') ++pos;
+        else break;
+    }
+    return parts;
+}
+
+bool isVersionNewer(std::string_view candidate, std::string_view current) {
+    const auto a = parseSemverTuple(candidate);
+    const auto b = parseSemverTuple(current);
+    return a && b && *a > *b;
+}
+
+std::string readActiveInstalledVersion() {
+    try {
+        const auto appRoot = localAppDataInstallRoot();
+        if (appRoot.empty()) return {};
+        const auto file = appRoot / L"core" / L"active_version.txt";
+        std::error_code ec;
+        if (!std::filesystem::is_regular_file(file, ec)) return {};
+        std::ifstream in(file, std::ios::binary);
+        std::string line;
+        if (!std::getline(in, line)) return {};
+        return trimPathUtf8(line);
+    } catch (...) {
+        return {};
+    }
+}
+
+enum class StartupUpdateKind { None, UpToDate, UpdateAvailable, RestartRequired };
+
+struct StartupUpdateSnapshot {
+    StartupUpdateKind kind = StartupUpdateKind::None;
+    std::string version;
+};
+
+struct StartupUpdateState {
+    std::mutex mutex;
+    StartupUpdateKind kind = StartupUpdateKind::None;
+    std::string version;
+    std::atomic<bool> started{false};
+};
+
+StartupUpdateState& startupUpdateState() {
+    static StartupUpdateState s;
+    return s;
+}
+
+void recordUpdateState(StartupUpdateKind kind, std::string version) {
+    auto& st = startupUpdateState();
+    std::lock_guard lock(st.mutex);
+    st.kind = kind;
+    st.version = std::move(version);
+}
+
+StartupUpdateSnapshot currentUpdateSnapshot() {
+    auto& st = startupUpdateState();
+    std::lock_guard lock(st.mutex);
+    return {st.kind, st.version};
+}
+
+DWORD WINAPI startupUpdateThreadProc(LPVOID ctx) {
+    HMODULE selfMod = static_cast<HMODULE>(ctx);
+    try {
+        if (const auto active = readActiveInstalledVersion(); !active.empty() && isVersionNewer(active, CKN_VERSION_STR)) {
+            recordUpdateState(StartupUpdateKind::RestartRequired, active);
+        } else if (const auto repo = configuredUpdateRepo(); !repo.empty() && repo.find('/') != std::string::npos) {
+            const std::string url = "https://github.com/" + repo + "/releases/latest/download/latest.json";
+            const std::string manifest = dynamicHttpsGet(url, size_t(256) << 10, 1, 4500);
+            if (const auto latest = extractJsonString(manifest, "version"); latest && !latest->empty()) {
+                if (isVersionNewer(*latest, CKN_VERSION_STR)) {
+                    recordUpdateState(StartupUpdateKind::UpdateAvailable, *latest);
+                } else {
+                    recordUpdateState(StartupUpdateKind::UpToDate, CKN_VERSION_STR);
+                }
+            }
+        }
+    } catch (...) {
+        // Silent on offline hosts or transient network issues.
+    }
+    if (selfMod) FreeLibraryAndExitThread(selfMod, 0);
+    return 0;
+}
+
+void maybeStartBackgroundUpdateCheck() {
+    // Immediate local check (no network) in case a newer version is already staged on disk.
+    if (const auto active = readActiveInstalledVersion(); !active.empty() && isVersionNewer(active, CKN_VERSION_STR)) {
+        recordUpdateState(StartupUpdateKind::RestartRequired, active);
+        startupUpdateState().started.store(true, std::memory_order_relaxed);
+        return;
+    }
+    if (!autoUpdateCheckEnabled()) return;
+    const auto repo = configuredUpdateRepo();
+    if (repo.empty() || repo.find('/') == std::string::npos) return;
+    if (startupUpdateState().started.exchange(true)) return;
+
+    // Pin DLL refcount for the thread lifetime so unload can never unmap code while the thread runs.
+    HMODULE selfMod = nullptr;
+    if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
+                            reinterpret_cast<LPCWSTR>(&moduleAnchor), &selfMod)) {
+        selfMod = nullptr;
+    }
+    HANDLE hThread = CreateThread(nullptr, 0, startupUpdateThreadProc, selfMod, 0, nullptr);
+    if (hThread) {
+        CloseHandle(hThread);
+    } else if (selfMod) {
+        FreeLibrary(selfMod);
+    }
+}
+
 void saveUserPrefs(const UserPrefs& prefs) {
     std::lock_guard lock(prefsMutex());
     std::error_code ec;
@@ -610,7 +794,10 @@ struct Instance {
     OfxParamHandle mode = nullptr, performance = nullptr, vramLimit = nullptr, status = nullptr, refresh = nullptr;
     OfxParamHandle processBtn = nullptr, cancelBtn = nullptr;
     OfxParamHandle customRange = nullptr, startFrame = nullptr, endFrame = nullptr;
-    OfxParamHandle updateStatus = nullptr;
+    OfxParamHandle updatesGroup = nullptr, updateStatus = nullptr;
+
+    StartupUpdateKind appliedUpdateKind = StartupUpdateKind::None;
+    std::string appliedUpdateVersion;
 
     std::shared_ptr<ckn::Keyer> engine;
     std::filesystem::path lastModels;
@@ -655,6 +842,7 @@ struct Instance {
              {"customRange", &customRange}, {"startFrame", &startFrame}, {"endFrame", &endFrame},
              {"updateStatus", &updateStatus}})
             check(param->paramGetHandle(set, item.first, item.second, nullptr), "Parameter handle");
+        if (param->paramGetHandle(set, "updatesGroup", &updatesGroup, nullptr) != kOfxStatOK) updatesGroup = nullptr;
 
         const auto prefs = loadUserPrefs();
         std::error_code ec;
@@ -665,7 +853,36 @@ struct Instance {
         if (!prefs.cacheFolder.empty() && text(cacheFolder, 0.0).empty()) {
             param->paramSetValue(cacheFolder, prefs.cacheFolder.c_str());
         }
+        maybeStartBackgroundUpdateCheck();
+        syncUpdateNotice(0.0);
         initializing.store(false);
+    }
+    void syncUpdateNotice(double time) {
+        const auto snap = currentUpdateSnapshot();
+        if (snap.kind != StartupUpdateKind::UpdateAvailable && snap.kind != StartupUpdateKind::RestartRequired) return;
+        if (appliedUpdateKind == snap.kind && appliedUpdateVersion == snap.version) return;
+        appliedUpdateKind = snap.kind;
+        appliedUpdateVersion = snap.version;
+
+        if (snap.kind == StartupUpdateKind::UpdateAvailable) {
+            param->paramSetValue(updateStatus, ("Update available: v" + snap.version + " (installed v" CKN_VERSION_STR ")").c_str());
+            const auto curStatus = text(status, time);
+            if (curStatus.empty() || curStatus == "Ready") {
+                param->paramSetValue(status, ("Update available: v" + snap.version + " — open Updates to install").c_str());
+            }
+        } else if (snap.kind == StartupUpdateKind::RestartRequired) {
+            param->paramSetValue(updateStatus, ("v" + snap.version + " ready — restart Resolve").c_str());
+            const auto curStatus = text(status, time);
+            if (curStatus.empty() || curStatus == "Ready" || curStatus.starts_with("Update available:")) {
+                param->paramSetValue(status, ("Update v" + snap.version + " ready — restart Resolve").c_str());
+            }
+        }
+        if (updatesGroup) {
+            OfxPropertySetHandle gp = nullptr;
+            if (param->paramGetPropertySet(updatesGroup, &gp) == kOfxStatOK && gp) {
+                prop->propSetInt(gp, kOfxParamPropGroupOpen, 0, 1);
+            }
+        }
     }
     int integer(OfxParamHandle handle, double time) const { int value = 0; check(param->paramGetValueAtTime(handle, time, &value), "Read parameter"); return value; }
     double real(OfxParamHandle handle, double time) const { double value = 0; check(param->paramGetValueAtTime(handle, time, &value), "Read parameter"); return value; }
@@ -697,7 +914,7 @@ struct Instance {
         s.gpuMemoryPercent = vramLimitChoiceToPercent(integer(vramLimit, time));
         return s;
     }
-    std::filesystem::path weightsFolder(double time) const {
+    std::optional<std::filesystem::path> tryWeightsFolder(double time) const {
         const auto val = trimPathUtf8(text(modelFolder, time));
         if (!val.empty()) return pathFromUtf8(val);
         const auto prefs = loadUserPrefs();
@@ -706,7 +923,12 @@ struct Instance {
             const auto saved = pathFromUtf8(prefs.modelsFolder);
             if (std::filesystem::is_directory(saved, ec)) return saved;
         }
-        return projectRoot() / "models";
+        if (auto root = tryProjectRoot()) return *root / "models";
+        return std::nullopt;
+    }
+    std::filesystem::path weightsFolder(double time) const {
+        if (auto dir = tryWeightsFolder(time)) return *dir;
+        throw std::runtime_error("Models not found. Use Download Models under Updates or set Models Folder.");
     }
     std::filesystem::path cacheRootFolder(double time) const {
         const auto val = trimPathUtf8(text(cacheFolder, time));
@@ -834,6 +1056,13 @@ struct Instance {
         return time;
     }
 };
+Instance* tryInstance(OfxImageEffectHandle effect) noexcept {
+    if (!effect || !fx || !prop) return nullptr;
+    OfxPropertySetHandle properties = nullptr; void* pointer = nullptr;
+    if (fx->getPropertySet(effect, &properties) != kOfxStatOK || !properties) return nullptr;
+    if (prop->propGetPointer(properties, kOfxPropInstanceData, 0, &pointer) != kOfxStatOK) return nullptr;
+    return static_cast<Instance*>(pointer);
+}
 Instance& instance(OfxImageEffectHandle effect) {
     OfxPropertySetHandle properties = nullptr; void* pointer = nullptr;
     check(fx->getPropertySet(effect, &properties), "Effect properties");
@@ -845,12 +1074,20 @@ Instance& instance(OfxImageEffectHandle effect) {
 struct Image {
     OfxPropertySetHandle handle = nullptr;
     int bounds[4]{}, rowBytes = 0, channels = 0;
+    bool empty = false;
     bool isCuda = false;
     uint64_t devPtr = 0;
     size_t byteSize = 0;
     float* data = nullptr;
-    Image(OfxImageClipHandle clip, double time, bool cuda = false) : isCuda(cuda) {
-        check(fx->clipGetImage(clip, time, nullptr, &handle), "Fetch frame");
+    Image(OfxImageClipHandle clip, double time, bool cuda = false, ckn::GpuContext* gpu = nullptr, bool allowEmpty = false) {
+        const OfxStatus fetchStatus = fx->clipGetImage(clip, time, nullptr, &handle);
+        if (fetchStatus != kOfxStatOK) {
+            if (allowEmpty && fetchStatus == kOfxStatFailed) {
+                empty = true;
+                return;
+            }
+            check(fetchStatus, "Fetch frame");
+        }
         try {
             char* depth = nullptr; char* components = nullptr; void* pointer = nullptr;
             check(prop->propGetString(handle, kOfxImageEffectPropPixelDepth, 0, &depth), "Frame depth");
@@ -862,13 +1099,31 @@ struct Image {
             check(prop->propGetIntN(handle, kOfxImagePropBounds, 4, bounds), "Frame bounds");
             check(prop->propGetInt(handle, kOfxImagePropRowBytes, 0, &rowBytes), "Frame stride");
             check(prop->propGetPointer(handle, kOfxImagePropData, 0, &pointer), "Frame pixels");
+            if (allowEmpty && (!pointer || width() <= 0 || height() <= 0)) {
+                fx->clipReleaseImage(handle);
+                handle = nullptr;
+                empty = true;
+                return;
+            }
             if (!channels || !pointer || width() <= 0 || height() <= 0 || width() > 16384 || height() > 16384 ||
                 std::abs(int64_t(rowBytes)) < int64_t(width()) * channels * 4) throw std::runtime_error("Invalid host image layout");
-            if (isCuda) {
-                if (rowBytes <= 0) throw std::runtime_error("Invalid CUDA image stride");
-                devPtr = reinterpret_cast<uintptr_t>(pointer);
-                byteSize = size_t(rowBytes) * size_t(height());
+            if (cuda) {
+                if (!gpu) throw std::runtime_error("CUDA image requires an active GPU context");
+                const auto addr = reinterpret_cast<uintptr_t>(pointer);
+                const auto loc = gpu->classifyPointer(addr);
+                if (loc == ckn::GpuContext::PointerLocation::SameDevice) {
+                    if (rowBytes <= 0) throw std::runtime_error("Invalid CUDA image stride");
+                    isCuda = true;
+                    devPtr = addr;
+                    byteSize = size_t(rowBytes) * size_t(height());
+                } else if (loc == ckn::GpuContext::PointerLocation::OtherDevice) {
+                    throw std::runtime_error("Host CUDA buffer belongs to a different GPU");
+                } else {
+                    isCuda = false;
+                    data = static_cast<float*>(pointer);
+                }
             } else {
+                isCuda = false;
                 data = static_cast<float*>(pointer);
             }
         } catch (...) { fx->clipReleaseImage(handle); handle = nullptr; throw; }
@@ -923,24 +1178,61 @@ struct Image {
         });
         return frame;
     }
-    std::vector<float> readHint(ckn::GpuContext* gpu = nullptr) const {
-        const int w = width(), h = height();
-        std::vector<float> result(size_t(w) * h);
+    std::vector<float> readHint(const int srcBounds[4], ckn::GpuContext* gpu = nullptr) const {
+        const int dstW = srcBounds[2] - srcBounds[0];
+        const int dstH = srcBounds[3] - srcBounds[1];
+        if (dstW <= 0 || dstH <= 0) throw std::runtime_error("Invalid source bounds for Alpha Hint");
+        std::vector<float> result(size_t(dstW) * dstH, 0.f);
+        if (empty) return result;
+        const int interX0 = std::max(srcBounds[0], bounds[0]);
+        const int interY0 = std::max(srcBounds[1], bounds[1]);
+        const int interX1 = std::min(srcBounds[2], bounds[2]);
+        const int interY1 = std::min(srcBounds[3], bounds[3]);
+        if (interX0 >= interX1 || interY0 >= interY1) return result;
         if (isCuda) {
             if (!gpu) throw std::runtime_error("CUDA hint image requires an active GPU context");
-            auto unpacked = gpu->empty({size_t(h), size_t(w)}, ckn::ScalarType::Float32);
-            ckn::gpuUnpackOfxHint(*gpu, devPtr, byteSize, rowBytes, w, h, channels, unpacked);
+            auto unpacked = gpu->empty({size_t(dstH), size_t(dstW)}, ckn::ScalarType::Float32);
+            ckn::gpuUnpackOfxHint(*gpu, devPtr, byteSize, rowBytes, bounds, channels, srcBounds, unpacked);
             gpu->downloadBytes(unpacked, std::as_writable_bytes(std::span<float>(result)));
             return result;
         }
-        ckn::parallelFor(size_t(h), 32, [&](size_t yb, size_t ye) {
-            for (size_t y = yb; y < ye; ++y) {
-                const float* srcRow = pixel(bounds[0], bounds[3] - 1 - int(y));
-                float* dstRow = result.data() + y * size_t(w);
+        int channelIdx = 0;
+        if (channels == 4) {
+            const bool coversAll = bounds[0] <= srcBounds[0] && bounds[1] <= srcBounds[1]
+                                && bounds[2] >= srcBounds[2] && bounds[3] >= srcBounds[3];
+            if (!coversAll) {
+                channelIdx = 3;
+            } else {
+                bool nonOpaque = false;
+                bool nonWhiteRed = false;
+                for (int y = interY0; y < interY1 && !(nonOpaque && nonWhiteRed); ++y) {
+                    const float* row = pixel(interX0, y);
+                    const int count = interX1 - interX0;
+                    for (int i = 0; i < count; ++i) {
+                        const float r = row[size_t(i) * 4 + 0];
+                        const float a = row[size_t(i) * 4 + 3];
+                        if (!(std::isfinite(a) && a >= 0.999f && a <= 1.001f)) nonOpaque = true;
+                        if (std::isfinite(r) && r < 0.999f) nonWhiteRed = true;
+                        if (nonOpaque && nonWhiteRed) break;
+                    }
+                }
+                channelIdx = (!nonOpaque && nonWhiteRed) ? 0 : 3;
+            }
+        }
+        const int outYBegin = srcBounds[3] - interY1;
+        const int outYEnd = srcBounds[3] - interY0;
+        const int outXOffset = interX0 - srcBounds[0];
+        const int copyW = interX1 - interX0;
+        ckn::parallelFor(size_t(outYEnd - outYBegin), 32, [&](size_t rb, size_t re) {
+            for (size_t r = rb; r < re; ++r) {
+                const int outY = outYBegin + int(r);
+                const int ofxY = srcBounds[3] - 1 - outY;
+                const float* srcRow = pixel(interX0, ofxY);
+                float* dstRow = result.data() + size_t(outY) * dstW + outXOffset;
                 if (channels == 1) {
-                    std::memcpy(dstRow, srcRow, size_t(w) * sizeof(float));
+                    std::memcpy(dstRow, srcRow, size_t(copyW) * sizeof(float));
                 } else {
-                    for (int x = 0; x < w; ++x) dstRow[x] = srcRow[size_t(x) * channels];
+                    for (int x = 0; x < copyW; ++x) dstRow[x] = srcRow[size_t(x) * channels + channelIdx];
                 }
             }
         });
@@ -1220,22 +1512,20 @@ struct InputFrame {
 
 InputFrame readFrame(const Instance& inst, double time, bool premult, bool useHint,
                      bool cuda = false, ckn::GpuContext* gpu = nullptr) {
-    Image image(inst.source, time, cuda);
+    Image image(inst.source, time, cuda, gpu, false);
     InputFrame result;
     result.image = image.read(premult, gpu);
     std::copy_n(image.bounds, 4, result.bounds.begin());
     if (useHint) {
-        Image hint(inst.hint, time, cuda);
-        if (!std::equal(hint.bounds, hint.bounds + 4, result.bounds.begin()))
-            throw std::runtime_error("Alpha Hint and Source must have the same bounds");
-        result.hint = hint.readHint(gpu);
+        Image hint(inst.hint, time, cuda, gpu, true);
+        result.hint = hint.readHint(image.bounds, gpu);
     }
     return result;
 }
 
-ckn::ShotSettings shotSettings(const Instance& inst, double time, const ckn::Settings& settings) {
+ckn::ShotSettings shotSettings(const Instance& inst, double time, const ckn::Settings& settings, bool allowMissingModels = false) {
     ckn::ShotSettings s;
-    s.models = inst.weightsFolder(time);
+    s.models = allowMissingModels ? inst.tryWeightsFolder(time).value_or(std::filesystem::path{}) : inst.weightsFolder(time);
     s.linear = settings.inputLinear;
     s.hintConnected = inst.hasHint();
     s.hintStrength = settings.hintStrength;
@@ -1622,6 +1912,7 @@ OfxStatus render(OfxImageEffectHandle effect, OfxPropertySetHandle input) {
     const bool cudaEnabled = cudaFlag != 0;
 
     const bool thumbnail = inst.isThumbnailClip();
+    if (!thumbnail) inst.syncUpdateNotice(time);
     if (!thumbnail && inst.armedProcess.exchange(false)) {
         processShot(inst, time, cudaEnabled);
     } else if (!thumbnail && inst.processing.load()) {
@@ -1636,8 +1927,14 @@ OfxStatus render(OfxImageEffectHandle effect, OfxPropertySetHandle input) {
     const bool premult = premultiplied(inst.source);
     const bool original = settings.output == ckn::Output::Original;
     const bool live = !thumbnail && !original && inst.integer(inst.mode, time) == 1 && !inst.processing.load();
-    const auto key = shotSettings(inst, time, settings);
-    const auto cache = !original && !live ? inst.loadOrGetShot(time, key) : nullptr;
+    const auto key = shotSettings(inst, time, settings, !live);
+    if (!thumbnail && !live && key.models.empty()) {
+        const auto curStatus = inst.text(inst.status, time);
+        if (curStatus.empty() || curStatus == "Ready") {
+            inst.setStatus("Models not found — open Updates → Download Models", false);
+        }
+    }
+    const auto cache = (!original && !live && !key.models.empty()) ? inst.loadOrGetShot(time, key) : nullptr;
     const bool isAnchorTime = std::trunc(time) == time && int64_t(time) == key.referenceFrame;
     const bool usesHint = live ? key.hintConnected
                                : (cache && key.hintConnected && (!key.singleFrameHint || isAnchorTime));
@@ -1645,84 +1942,93 @@ OfxStatus render(OfxImageEffectHandle effect, OfxPropertySetHandle input) {
     // Fast GPU Zero-Copy path for DaVinci Resolve CUDA Render (cached playback, live Look/Despill tweaks, passthrough).
     if (cudaEnabled && !live) {
         auto gpu = inst.ensureLookGpu();
-        Image srcImg(inst.source, time, true);
-        if (gpu->isDevicePointerOnDevice(srcImg.devPtr)) {
+        Image srcImg(inst.source, time, true, gpu.get(), false);
+        if (srcImg.isCuda) {
             if (fx->abort(effect)) return kOfxStatOK;
-            Image outImg(inst.output, time, true);
+            Image outImg(inst.output, time, true, gpu.get(), false);
             if (outImg.channels != 4) throw std::runtime_error("Host must supply an RGBA output");
-            int window[4]{}; check(prop->propGetIntN(input, kOfxImageEffectPropRenderWindow, 4, window), "Render window");
+            if (outImg.isCuda) {
+                int window[4]{}; check(prop->propGetIntN(input, kOfxImageEffectPropRenderWindow, 4, window), "Render window");
 
-            const bool canLookup = cache && !original && time >= INT32_MIN && time <= INT32_MAX && std::trunc(time) == time;
-            bool keyedGpu = false;
-            if (canLookup) {
-                std::lock_guard glock(inst.gpuLookMutex);
-                const int w = srcImg.width(), h = srcImg.height();
-                auto unpacked = gpu->empty({size_t(h), size_t(w), 4}, ckn::ScalarType::Float32);
-                ckn::gpuUnpackOfxSource(*gpu, srcImg.devPtr, srcImg.byteSize, srcImg.rowBytes, w, h, srcImg.channels, premult, unpacked);
-                const uint64_t geom = (uint64_t(w) << 32) | uint32_t(h);
-                const uint64_t imgHash = ckn::gpuFastHash64(*gpu, unpacked.address, unpacked.bytes(), 14695981039346656037ull ^ geom);
-                unpacked = {};
-                uint64_t hintHash = 0;
-                if (usesHint) {
-                    Image hintImg(inst.hint, time, true);
-                    if (!std::equal(hintImg.bounds, hintImg.bounds + 4, srcImg.bounds))
-                        throw std::runtime_error("Alpha Hint and Source must have the same bounds");
-                    auto hintBuf = gpu->empty({size_t(h), size_t(w)}, ckn::ScalarType::Float32);
-                    ckn::gpuUnpackOfxHint(*gpu, hintImg.devPtr, hintImg.byteSize, hintImg.rowBytes, w, h, hintImg.channels, hintBuf);
-                    hintHash = ckn::gpuFastHash64(*gpu, hintBuf.address, hintBuf.bytes(), size_t(w) * size_t(h));
-                }
-                const ckn::SourceStamp stamp{imgHash, hintHash};
-                const int64_t fTime = int64_t(time);
-                if (cache->hasFrame(fTime, key, stamp)) {
-                    const bool gpuCacheHit = inst.lastGpuPredHalf4.storage
-                        && inst.lastGpuCtx.lock() == gpu
-                        && inst.lastGpuShot.lock() == cache
-                        && inst.lastGpuTime == fTime
-                        && inst.lastGpuStamp == stamp
-                        && inst.lastGpuW == w && inst.lastGpuH == h;
-                    std::optional<ckn::Prediction> loadedPred;
-                    if (!gpuCacheHit) {
-                        loadedPred = cache->find(fTime, key, stamp);
-                        if (loadedPred && loadedPred->width == w && loadedPred->height == h) {
-                            inst.lastGpuPredHalf4 = gpu->uploadBytes(
-                                std::as_bytes(std::span<const uint16_t>(loadedPred->rgba)),
-                                {size_t(h), size_t(w), 4}, ckn::ScalarType::Float16);
-                            inst.lastGpuCtx = gpu;
-                            inst.lastGpuShot = cache;
-                            inst.lastGpuTime = fTime;
-                            inst.lastGpuStamp = stamp;
-                            inst.lastGpuW = w;
-                            inst.lastGpuH = h;
+                const bool canLookup = cache && !original && time >= INT32_MIN && time <= INT32_MAX && std::trunc(time) == time;
+                bool keyedGpu = false;
+                if (canLookup) {
+                    std::lock_guard glock(inst.gpuLookMutex);
+                    const int w = srcImg.width(), h = srcImg.height();
+                    auto unpacked = gpu->empty({size_t(h), size_t(w), 4}, ckn::ScalarType::Float32);
+                    ckn::gpuUnpackOfxSource(*gpu, srcImg.devPtr, srcImg.byteSize, srcImg.rowBytes, w, h, srcImg.channels, premult, unpacked);
+                    const uint64_t geom = (uint64_t(w) << 32) | uint32_t(h);
+                    const uint64_t imgHash = ckn::gpuFastHash64(*gpu, unpacked.address, unpacked.bytes(), 14695981039346656037ull ^ geom);
+                    unpacked = {};
+                    uint64_t hintHash = 0;
+                    if (usesHint) {
+                        Image hintImg(inst.hint, time, true, gpu.get(), true);
+                        if (hintImg.empty) {
+                            auto hintBuf = gpu->zeros({size_t(h), size_t(w)}, ckn::ScalarType::Float32);
+                            hintHash = ckn::gpuFastHash64(*gpu, hintBuf.address, hintBuf.bytes(), size_t(w) * size_t(h));
+                        } else if (hintImg.isCuda) {
+                            auto hintBuf = gpu->empty({size_t(h), size_t(w)}, ckn::ScalarType::Float32);
+                            ckn::gpuUnpackOfxHint(*gpu, hintImg.devPtr, hintImg.byteSize, hintImg.rowBytes,
+                                                  hintImg.bounds, hintImg.channels, srcImg.bounds, hintBuf);
+                            hintHash = ckn::gpuFastHash64(*gpu, hintBuf.address, hintBuf.bytes(), size_t(w) * size_t(h));
+                        } else {
+                            auto hintCpu = hintImg.readHint(srcImg.bounds, nullptr);
+                            hintHash = ckn::fastHash64(std::as_bytes(std::span<const float>(hintCpu)), size_t(w) * size_t(h));
                         }
                     }
-                    if (inst.lastGpuPredHalf4.storage && inst.lastGpuTime == fTime && inst.lastGpuStamp == stamp) {
-                        auto autoCol = cache->autoScreenColor();
-                        if (!autoCol && settings.screenColorMode == ckn::ScreenColorMode::Auto && settings.despill > 0.f) {
-                            if (!loadedPred) loadedPred = cache->find(fTime, key, stamp);
-                            if (loadedPred) {
-                                auto srcCpu = srcImg.read(premult, gpu.get());
-                                autoCol = ckn::detectScreenColor(*loadedPred, srcCpu, settings.inputLinear);
-                                cache->setAutoScreenColor(*autoCol);
+                    const ckn::SourceStamp stamp{imgHash, hintHash};
+                    const int64_t fTime = int64_t(time);
+                    if (cache->hasFrame(fTime, key, stamp)) {
+                        const bool gpuCacheHit = inst.lastGpuPredHalf4.storage
+                            && inst.lastGpuCtx.lock() == gpu
+                            && inst.lastGpuShot.lock() == cache
+                            && inst.lastGpuTime == fTime
+                            && inst.lastGpuStamp == stamp
+                            && inst.lastGpuW == w && inst.lastGpuH == h;
+                        std::optional<ckn::Prediction> loadedPred;
+                        if (!gpuCacheHit) {
+                            loadedPred = cache->find(fTime, key, stamp);
+                            if (loadedPred && loadedPred->width == w && loadedPred->height == h) {
+                                inst.lastGpuPredHalf4 = gpu->uploadBytes(
+                                    std::as_bytes(std::span<const uint16_t>(loadedPred->rgba)),
+                                    {size_t(h), size_t(w), 4}, ckn::ScalarType::Float16);
+                                inst.lastGpuCtx = gpu;
+                                inst.lastGpuShot = cache;
+                                inst.lastGpuTime = fTime;
+                                inst.lastGpuStamp = stamp;
+                                inst.lastGpuW = w;
+                                inst.lastGpuH = h;
                             }
                         }
-                        ckn::gpuApplyLookToOfx(*gpu, srcImg.devPtr, srcImg.byteSize, srcImg.rowBytes, srcImg.channels, premult,
-                                               srcImg.bounds, inst.lastGpuPredHalf4,
-                                               outImg.devPtr, outImg.byteSize, outImg.rowBytes, outImg.bounds, window,
-                                               settings, autoCol ? &*autoCol : nullptr);
-                        gpu->synchronize();
-                        keyedGpu = true;
+                        if (inst.lastGpuPredHalf4.storage && inst.lastGpuTime == fTime && inst.lastGpuStamp == stamp) {
+                            auto autoCol = cache->autoScreenColor();
+                            if (!autoCol && settings.screenColorMode == ckn::ScreenColorMode::Auto && settings.despill > 0.f) {
+                                if (!loadedPred) loadedPred = cache->find(fTime, key, stamp);
+                                if (loadedPred) {
+                                    auto srcCpu = srcImg.read(premult, gpu.get());
+                                    autoCol = ckn::detectScreenColor(*loadedPred, srcCpu, settings.inputLinear);
+                                    cache->setAutoScreenColor(*autoCol);
+                                }
+                            }
+                            ckn::gpuApplyLookToOfx(*gpu, srcImg.devPtr, srcImg.byteSize, srcImg.rowBytes, srcImg.channels, premult,
+                                                   srcImg.bounds, inst.lastGpuPredHalf4,
+                                                   outImg.devPtr, outImg.byteSize, outImg.rowBytes, outImg.bounds, window,
+                                                   settings, autoCol ? &*autoCol : nullptr);
+                            gpu->synchronize();
+                            keyedGpu = true;
+                        }
                     }
                 }
+                if (!keyedGpu) {
+                    std::lock_guard glock(inst.gpuLookMutex);
+                    ckn::gpuPassthroughToOfx(*gpu, srcImg.devPtr, srcImg.byteSize, srcImg.rowBytes, srcImg.channels, premult,
+                                             srcImg.bounds, outImg.devPtr, outImg.byteSize, outImg.rowBytes, outImg.bounds,
+                                             window, outputIsPremultiplied(settings.output, premult));
+                    gpu->synchronize();
+                }
+                if (message) message->clearPersistentMessage(effect);
+                return kOfxStatOK;
             }
-            if (!keyedGpu) {
-                std::lock_guard glock(inst.gpuLookMutex);
-                ckn::gpuPassthroughToOfx(*gpu, srcImg.devPtr, srcImg.byteSize, srcImg.rowBytes, srcImg.channels, premult,
-                                         srcImg.bounds, outImg.devPtr, outImg.byteSize, outImg.rowBytes, outImg.bounds,
-                                         window, outputIsPremultiplied(settings.output, premult));
-                gpu->synchronize();
-            }
-            if (message) message->clearPersistentMessage(effect);
-            return kOfxStatOK;
         }
     }
 
@@ -1765,11 +2071,11 @@ OfxStatus render(OfxImageEffectHandle effect, OfxPropertySetHandle input) {
         }
     }
     if (fx->abort(effect)) return kOfxStatOK;
-    Image output(inst.output, time, cudaEnabled);
+    if (cudaEnabled && !ioGpu) ioGpu = inst.ensureLookGpu();
+    Image output(inst.output, time, cudaEnabled, ioGpu.get(), false);
     if (output.channels != 4) throw std::runtime_error("Host must supply an RGBA output");
     int window[4]{}; check(prop->propGetIntN(input, kOfxImageEffectPropRenderWindow, 4, window), "Render window");
-    if (cudaEnabled) {
-        if (!ioGpu) ioGpu = inst.ensureLookGpu();
+    if (output.isCuda) {
         std::lock_guard glock(inst.gpuLookMutex);
         ckn::gpuWriteFrameToOfx(*ioGpu, result, sourceBounds.data(), output.devPtr, output.byteSize, output.rowBytes, output.bounds, window);
         ioGpu->synchronize();
@@ -1875,6 +2181,7 @@ OfxStatus dispatch(const char* action, OfxImageEffectHandle effect, OfxPropertyS
         auto& inst = instance(effect);
         double time = 0;
         prop->propGetDouble(input, kOfxPropTime, 0, &time);
+        inst.syncUpdateNotice(time);
         if (!std::strcmp(name, "process")) {
             if (inst.processing.load() || inst.armedProcess.load()) return kOfxStatOK;
             if (!inst.isSourceConnected()) {
@@ -1905,8 +2212,10 @@ OfxStatus dispatch(const char* action, OfxImageEffectHandle effect, OfxPropertyS
             if (auto cached = inst.cachedShot()) autoCol = cached->autoScreenColor();
             if (!autoCol && !inst.processing.load()) {
                 const auto settings = inst.settings(time);
-                const auto key = shotSettings(inst, time, settings);
-                if (auto loaded = inst.loadOrGetShot(time, key)) autoCol = loaded->autoScreenColor();
+                const auto key = shotSettings(inst, time, settings, true);
+                if (!key.models.empty()) {
+                    if (auto loaded = inst.loadOrGetShot(time, key)) autoCol = loaded->autoScreenColor();
+                }
             }
             if (!autoCol) {
                 std::shared_ptr<ckn::Keyer> eng;
@@ -1996,17 +2305,26 @@ OfxStatus dispatch(const char* action, OfxImageEffectHandle effect, OfxPropertyS
                     const auto st = parseKeyValue(res.output, "STATUS");
                     if (st == "UPDATED") {
                         const auto ver = parseKeyValue(res.output, "VERSION");
+                        recordUpdateState(StartupUpdateKind::RestartRequired, ver);
+                        inst.appliedUpdateKind = StartupUpdateKind::RestartRequired;
+                        inst.appliedUpdateVersion = ver;
                         param->paramSetValue(inst.updateStatus, ("Updated to v" + ver + " — restart Resolve").c_str());
                         showNativeDialog(
                             "Updated CorridorKey Native to v" + ver + ".\n\nRestart DaVinci Resolve to load the new version.",
                             MB_OK | MB_ICONINFORMATION);
                     } else if (st == "RESTART_REQUIRED") {
                         const auto pending = parseKeyValue(res.output, "PENDING");
+                        recordUpdateState(StartupUpdateKind::RestartRequired, pending);
+                        inst.appliedUpdateKind = StartupUpdateKind::RestartRequired;
+                        inst.appliedUpdateVersion = pending;
                         param->paramSetValue(inst.updateStatus, ("v" + pending + " ready — restart Resolve").c_str());
                         showNativeDialog(
                             "Version v" + pending + " is already downloaded.\n\nRestart DaVinci Resolve to apply it.",
                             MB_OK | MB_ICONINFORMATION);
                     } else if (st == "UP_TO_DATE") {
+                        recordUpdateState(StartupUpdateKind::UpToDate, CKN_VERSION_STR);
+                        inst.appliedUpdateKind = StartupUpdateKind::UpToDate;
+                        inst.appliedUpdateVersion = CKN_VERSION_STR;
                         param->paramSetValue(inst.updateStatus, "v" CKN_VERSION_STR " (up to date)");
                         showNativeDialog("CorridorKey Native v" CKN_VERSION_STR " is already up to date.",
                                          MB_OK | MB_ICONINFORMATION);
@@ -2030,17 +2348,26 @@ OfxStatus dispatch(const char* action, OfxImageEffectHandle effect, OfxPropertyS
                     const auto res = runUpdaterCompat(*updater, L"--check --quiet", curVerArg, 20000);
                     const auto st = parseKeyValue(res.output, "STATUS");
                     if (st == "UP_TO_DATE") {
+                        recordUpdateState(StartupUpdateKind::UpToDate, CKN_VERSION_STR);
+                        inst.appliedUpdateKind = StartupUpdateKind::UpToDate;
+                        inst.appliedUpdateVersion = CKN_VERSION_STR;
                         param->paramSetValue(inst.updateStatus, "v" CKN_VERSION_STR " (up to date)");
                         showNativeDialog("CorridorKey Native v" CKN_VERSION_STR " is up to date.",
                                          MB_OK | MB_ICONINFORMATION);
                     } else if (st == "RESTART_REQUIRED") {
                         const auto pending = parseKeyValue(res.output, "PENDING");
+                        recordUpdateState(StartupUpdateKind::RestartRequired, pending);
+                        inst.appliedUpdateKind = StartupUpdateKind::RestartRequired;
+                        inst.appliedUpdateVersion = pending;
                         param->paramSetValue(inst.updateStatus, ("v" + pending + " ready — restart Resolve").c_str());
                         showNativeDialog(
                             "Version v" + pending + " is already installed (running v" CKN_VERSION_STR ").\n\nRestart DaVinci Resolve to load the new version.",
                             MB_OK | MB_ICONINFORMATION);
                     } else if (st == "UPDATE_AVAILABLE") {
                         const auto lat = parseKeyValue(res.output, "LATEST");
+                        recordUpdateState(StartupUpdateKind::UpdateAvailable, lat);
+                        inst.appliedUpdateKind = StartupUpdateKind::UpdateAvailable;
+                        inst.appliedUpdateVersion = lat;
                         param->paramSetValue(inst.updateStatus, ("v" + lat + " available").c_str());
                         const int choice = showNativeDialog(
                             "Update available: v" + lat + " (installed: v" CKN_VERSION_STR ").\n\nDownload and install now?",
@@ -2061,10 +2388,12 @@ OfxStatus dispatch(const char* action, OfxImageEffectHandle effect, OfxPropertyS
             }
         } else if (!std::strcmp(name, "downloadModels")) {
             auto updater = locateUpdaterExe();
-            if (!updater) {
-                param->paramSetValue(inst.updateStatus, "Downloading updater...");
-                try { updater = bootstrapUpdaterExe(); } catch (...) {}
-            }
+            param->paramSetValue(inst.updateStatus, updater ? "Checking updater..." : "Downloading updater...");
+            try {
+                if (auto fresh = bootstrapUpdaterExe(updater ? 1 : 3, updater ? 5000 : 15000)) {
+                    updater = fresh;
+                }
+            } catch (...) {}
             if (!updater) {
                 param->paramSetValue(inst.updateStatus, "Updater not found (run CorridorKeySetup.exe)");
                 showNativeDialog(
@@ -2088,12 +2417,24 @@ OfxStatus dispatch(const char* action, OfxImageEffectHandle effect, OfxPropertyS
 OfxStatus entry(const char* action, const void* handle, OfxPropertySetHandle input, OfxPropertySetHandle output) noexcept {
     auto effect = reinterpret_cast<OfxImageEffectHandle>(const_cast<void*>(handle));
     try { return dispatch(action, effect, input, output); }
-    catch (const std::bad_alloc&) { return kOfxStatErrMemory; }
-    catch (const std::exception& error) {
+    catch (const std::bad_alloc&) {
+        logPluginError(action, "Out of memory");
+        if (auto* inst = tryInstance(effect)) {
+            try { inst->setStatus("Error: Out of memory", false); } catch (...) {}
+        }
+        return kOfxStatErrMemory;
+    } catch (const std::exception& error) {
+        logPluginError(action, error.what());
+        if (auto* inst = tryInstance(effect)) {
+            try { inst->setStatus(std::string("Error: ") + error.what(), false); } catch (...) {}
+        }
         if (message && effect) message->setPersistentMessage(effect, kOfxMessageError, "CorridorKeyNative", "%s", error.what());
         OutputDebugStringA((std::string("CorridorKey Native: ") + error.what() + "\n").c_str());
         return kOfxStatFailed;
-    } catch (...) { return kOfxStatErrFatal; }
+    } catch (...) {
+        logPluginError(action, "Unknown fatal error");
+        return kOfxStatErrFatal;
+    }
 }
 OfxPlugin plugin{kOfxImageEffectPluginApi, 1, "dev.corridorkey.native", CKN_VERSION_MAJOR, CKN_VERSION_MINOR, setHost, entry};
 }

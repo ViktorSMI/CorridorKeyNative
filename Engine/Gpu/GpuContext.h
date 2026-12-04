@@ -112,8 +112,11 @@ public:
     void launchGraph(const GpuGraph& graph);
     bool isCapturing() const;
 
+    enum class PointerLocation { Host, SameDevice, OtherDevice };
+
     void launch(std::string_view module, std::string_view kernel, size_t gridX, size_t gridY, size_t gridZ,
                 unsigned threads, unsigned sharedBytes, std::span<const KernelArg> args);
+    PointerLocation classifyPointer(uint64_t ptr) const;
     bool isDevicePointerOnDevice(uint64_t devPtr) const;
     void copyDeviceToHost(uint64_t srcDevPtr, std::span<std::byte> dstHost);
     void copyHostToDevice(std::span<const std::byte> srcHost, uint64_t dstDevPtr);

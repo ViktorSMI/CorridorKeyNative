@@ -647,7 +647,7 @@ constexpr std::array<UpstreamWeight, 4> kFoundationUpstreams{{
     },
     {
         "moge.pt",
-        "https://huggingface.co/Ruicheng/moge-2-vitb-normal/resolve/ca5f0e07ff01d3e5a849db120ca96ef3a223fd30b0c9146d1d81db504073da5f6/model.pt",
+        "https://huggingface.co/Ruicheng/moge-2-vitb-normal/resolve/ca5f0e07ff01d3e5a364c1d954ed12ee1814b368/model.pt",
         419110160ull,
         "16b8110e86d5dc5a849db120ca96ef3a223fd30b0c9146d1d81db504073da5f6"
     },

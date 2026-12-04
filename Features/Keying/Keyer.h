@@ -68,8 +68,9 @@ std::vector<float> extractAlphaHint(const Prediction& prediction, float* maxAlph
 uint64_t gpuFastHash64(GpuContext& gpu, uint64_t devPtr, size_t totalBytes, uint64_t seed = 0);
 void gpuUnpackOfxSource(GpuContext& gpu, uint64_t srcDev, size_t srcByteSize, int rowBytes, int width, int height,
                         int channels, bool premult, const GpuTensor& dstRgba);
-void gpuUnpackOfxHint(GpuContext& gpu, uint64_t hintDev, size_t hintByteSize, int rowBytes, int width, int height,
-                      int channels, const GpuTensor& dstHint);
+void gpuUnpackOfxHint(GpuContext& gpu, uint64_t hintDev, size_t hintByteSize, int rowBytes,
+                      const int hintBounds[4], int channels, const int srcBounds[4],
+                      const GpuTensor& dstHint);
 void gpuApplyLookToOfx(GpuContext& gpu, uint64_t srcDev, size_t srcByteSize, int srcRowBytes, int srcChannels, bool srcPremult,
                        const int srcBounds[4], const GpuTensor& predHalf4,
                        uint64_t dstDev, size_t dstByteSize, int dstRowBytes, const int dstBounds[4], const int window[4],

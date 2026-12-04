@@ -1409,20 +1409,89 @@ void gpuUnpackOfxSource(GpuContext& gpu, uint64_t srcDev, size_t srcByteSize, in
     gpu.launch("pixels", "ofx_unpack_source_cuda", blocks, 1, 1, 256, 0, args);
 }
 
-void gpuUnpackOfxHint(GpuContext& gpu, uint64_t hintDev, size_t hintByteSize, int rowBytes, int width, int height,
-                      int channels, const GpuTensor& dstHint) {
-    if (width <= 0 || height <= 0 || rowBytes <= 0 || channels <= 0)
-        throw std::invalid_argument("Invalid OFX CUDA hint geometry");
-    const size_t pixels = size_t(width) * size_t(height);
+void gpuUnpackOfxHint(GpuContext& gpu, uint64_t hintDev, size_t hintByteSize, int rowBytes,
+                      const int hintBounds[4], int channels, const int srcBounds[4],
+                      const GpuTensor& dstHint) {
+    const int dstW = srcBounds[2] - srcBounds[0];
+    const int dstH = srcBounds[3] - srcBounds[1];
+    if (dstW <= 0 || dstH <= 0)
+        throw std::invalid_argument("Invalid OFX source bounds for hint unpack");
+    const int hintW = hintBounds[2] - hintBounds[0];
+    const int hintH = hintBounds[3] - hintBounds[1];
+    const int interX0 = std::max(srcBounds[0], hintBounds[0]);
+    const int interY0 = std::max(srcBounds[1], hintBounds[1]);
+    const int interX1 = std::min(srcBounds[2], hintBounds[2]);
+    const int interY1 = std::min(srcBounds[3], hintBounds[3]);
+
+    const size_t pixels = size_t(dstW) * size_t(dstH);
     const size_t blocks = std::clamp((pixels + 255) / 256, size_t(1), size_t(65535));
     using A = KernelArg;
-    const std::array<A, 6> args{
+
+    if (!hintDev || hintByteSize == 0 || hintW <= 0 || hintH <= 0 || interX0 >= interX1 || interY0 >= interY1) {
+        const std::array<A, 13> args{
+            A::buffer(0, 0),
+            A::tensor(dstHint),
+            A::integer(uint32_t(dstW)),
+            A::integer(uint32_t(dstH)),
+            A::integer(0u),
+            A::integer(1u),
+            A::integer(0u),
+            A::integer(uint32_t(srcBounds[0])),
+            A::integer(uint32_t(srcBounds[3])),
+            A::integer(0u),
+            A::integer(0u),
+            A::integer(0u),
+            A::integer(0u)
+        };
+        gpu.launch("pixels", "ofx_unpack_hint_cuda", blocks, 1, 1, 256, 0, args);
+        return;
+    }
+
+    if (rowBytes <= 0 || channels <= 0)
+        throw std::invalid_argument("Invalid OFX CUDA hint geometry");
+
+    unsigned channelIdx = 0u;
+    if (channels == 4) {
+        const bool coversAll = hintBounds[0] <= srcBounds[0] && hintBounds[1] <= srcBounds[1]
+                            && hintBounds[2] >= srcBounds[2] && hintBounds[3] >= srcBounds[3];
+        if (!coversAll) {
+            channelIdx = 3u;
+        } else {
+            auto flagsGpu = gpu.zeros({2}, ScalarType::Float32);
+            const unsigned interW = unsigned(interX1 - interX0);
+            const unsigned interH = unsigned(interY1 - interY0);
+            const size_t probeTotal = size_t(interW) * interH;
+            const size_t probeBlocks = std::clamp((probeTotal + 255) / 256, size_t(1), size_t(65535));
+            const std::array<A, 7> probeArgs{
+                A::buffer(hintDev, hintByteSize),
+                A::buffer(flagsGpu.address, 2),
+                A::integer(uint32_t(rowBytes)),
+                A::integer(uint32_t(interX0 - hintBounds[0])),
+                A::integer(uint32_t(interY0 - hintBounds[1])),
+                A::integer(interW),
+                A::integer(interH)
+            };
+            gpu.launch("pixels", "ofx_probe_hint_rgba_cuda", probeBlocks, 1, 1, 256, 0, probeArgs);
+            uint32_t flags[2]{0u, 0u};
+            gpu.downloadBytes(flagsGpu, std::as_writable_bytes(std::span<uint32_t>(flags)));
+            channelIdx = (flags[0] == 0u && flags[1] != 0u) ? 0u : 3u;
+        }
+    }
+
+    const std::array<A, 13> args{
         A::buffer(hintDev, hintByteSize),
         A::tensor(dstHint),
-        A::integer(uint32_t(width)),
-        A::integer(uint32_t(height)),
+        A::integer(uint32_t(dstW)),
+        A::integer(uint32_t(dstH)),
         A::integer(uint32_t(rowBytes)),
-        A::integer(uint32_t(channels))
+        A::integer(uint32_t(channels)),
+        A::integer(channelIdx),
+        A::integer(uint32_t(srcBounds[0])),
+        A::integer(uint32_t(srcBounds[3])),
+        A::integer(uint32_t(hintBounds[0])),
+        A::integer(uint32_t(hintBounds[1])),
+        A::integer(uint32_t(hintBounds[2])),
+        A::integer(uint32_t(hintBounds[3]))
     };
     gpu.launch("pixels", "ofx_unpack_hint_cuda", blocks, 1, 1, 256, 0, args);
 }

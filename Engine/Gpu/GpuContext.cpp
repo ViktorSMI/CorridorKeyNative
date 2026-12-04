@@ -944,18 +944,22 @@ void GpuContext::launch(std::string_view module, std::string_view kernel, size_t
                         sharedBytes, state.stream, ptrs, nullptr), "Launch GPU kernel");
 }
 
-bool GpuContext::isDevicePointerOnDevice(uint64_t devPtr) const {
-    if (!devPtr) return false;
+GpuContext::PointerLocation GpuContext::classifyPointer(uint64_t ptr) const {
+    if (!ptr) return PointerLocation::Host;
     auto& s = *impl_;
     CurrentContext current(s.driver, s.context);
     unsigned memType = 0;
-    if (s.driver.cuPointerGetAttributeFn(&memType, CU_POINTER_ATTRIBUTE_MEMORY_TYPE, CUdeviceptr(devPtr)) != CUDA_SUCCESS)
-        return false;
-    if (memType != CU_MEMORYTYPE_DEVICE) return false;
+    if (s.driver.cuPointerGetAttributeFn(&memType, CU_POINTER_ATTRIBUTE_MEMORY_TYPE, CUdeviceptr(ptr)) != CUDA_SUCCESS)
+        return PointerLocation::Host;
+    if (memType != CU_MEMORYTYPE_DEVICE) return PointerLocation::Host;
     int ordinal = -1;
-    if (s.driver.cuPointerGetAttributeFn(&ordinal, CU_POINTER_ATTRIBUTE_DEVICE_ORDINAL, CUdeviceptr(devPtr)) != CUDA_SUCCESS)
-        return false;
-    return ordinal == int(s.device);
+    if (s.driver.cuPointerGetAttributeFn(&ordinal, CU_POINTER_ATTRIBUTE_DEVICE_ORDINAL, CUdeviceptr(ptr)) != CUDA_SUCCESS)
+        return PointerLocation::OtherDevice;
+    return ordinal == int(s.device) ? PointerLocation::SameDevice : PointerLocation::OtherDevice;
+}
+
+bool GpuContext::isDevicePointerOnDevice(uint64_t devPtr) const {
+    return classifyPointer(devPtr) == PointerLocation::SameDevice;
 }
 
 void GpuContext::copyDeviceToHost(uint64_t srcDevPtr, std::span<std::byte> dstHost) {

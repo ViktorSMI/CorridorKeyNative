@@ -395,16 +395,53 @@ extern "C" __global__ void ofx_unpack_source_cuda(const uint8_t* srcBytes, size_
     }
 }
 
+extern "C" __global__ void ofx_probe_hint_rgba_cuda(const uint8_t* srcBytes, size_t srcByteSize,
+    unsigned* outFlags, size_t outFlagsCount, unsigned rowBytes,
+    unsigned offX, unsigned offY, unsigned interW, unsigned interH) {
+    if (outFlagsCount < 2u) return;
+    const size_t total = size_t(interW) * interH;
+    const size_t step = size_t(gridDim.x) * blockDim.x;
+    unsigned localNonOpaque = 0u;
+    unsigned localNonWhiteRed = 0u;
+    for (size_t idx = size_t(blockIdx.x) * blockDim.x + threadIdx.x; idx < total; idx += step) {
+        if (localNonOpaque && localNonWhiteRed) break;
+        const unsigned y = unsigned(idx / interW);
+        const unsigned x = unsigned(idx - size_t(y) * interW);
+        const size_t byteOff = size_t(offY + y) * rowBytes + size_t(offX + x) * 4u * sizeof(float);
+        if (byteOff + 4u * sizeof(float) > srcByteSize) continue;
+        const float* p = reinterpret_cast<const float*>(srcBytes + byteOff);
+        const float r = p[0];
+        const float a = p[3];
+        if (!(isfinite(a) && a >= 0.999f && a <= 1.001f)) localNonOpaque = 1u;
+        if (isfinite(r) && r < 0.999f) localNonWhiteRed = 1u;
+    }
+    if (localNonOpaque && outFlags[0] == 0u) atomicOr(&outFlags[0], 1u);
+    if (localNonWhiteRed && outFlags[1] == 0u) atomicOr(&outFlags[1], 1u);
+}
+
 extern "C" __global__ void ofx_unpack_hint_cuda(const uint8_t* srcBytes, size_t srcByteSize,
-    float* dstHint, size_t dstElems, unsigned width, unsigned height, unsigned rowBytes, unsigned channels) {
-    const size_t totalPixels = size_t(width) * height;
+    float* dstHint, size_t dstElems, unsigned dstW, unsigned dstH, unsigned rowBytes,
+    unsigned channels, unsigned channelIdx,
+    int srcX0, int srcY1, int hintX0, int hintY0, int hintX1, int hintY1) {
+    const size_t totalPixels = size_t(dstW) * dstH;
     const size_t step = size_t(gridDim.x) * blockDim.x;
     for (size_t pixel = size_t(blockIdx.x) * blockDim.x + threadIdx.x; pixel < totalPixels; pixel += step) {
-        const unsigned y = unsigned(pixel / width);
-        const unsigned x = unsigned(pixel - size_t(y) * width);
-        const unsigned srcY = height - 1u - y;
-        const size_t byteOff = size_t(srcY) * rowBytes + size_t(x) * channels * sizeof(float);
-        if (byteOff + sizeof(float) > srcByteSize || pixel >= dstElems) continue;
+        if (pixel >= dstElems) continue;
+        const unsigned y = unsigned(pixel / dstW);
+        const unsigned x = unsigned(pixel - size_t(y) * dstW);
+        const int ofxX = srcX0 + int(x);
+        const int ofxY = srcY1 - 1 - int(y);
+        if (ofxX < hintX0 || ofxX >= hintX1 || ofxY < hintY0 || ofxY >= hintY1) {
+            dstHint[pixel] = 0.f;
+            continue;
+        }
+        const unsigned hx = unsigned(ofxX - hintX0);
+        const unsigned hy = unsigned(ofxY - hintY0);
+        const size_t byteOff = size_t(hy) * rowBytes + (size_t(hx) * channels + channelIdx) * sizeof(float);
+        if (byteOff + sizeof(float) > srcByteSize) {
+            dstHint[pixel] = 0.f;
+            continue;
+        }
         dstHint[pixel] = *reinterpret_cast<const float*>(srcBytes + byteOff);
     }
 }
